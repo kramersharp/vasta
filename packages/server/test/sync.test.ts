@@ -10,6 +10,7 @@ import {
   builtinTypeId,
   createBuiltinTypes,
   formatHlc,
+  hlcTime,
   mergeFields,
   recordFields,
   type FieldClock,
@@ -371,6 +372,27 @@ describe('sync', () => {
     await a.pullPage(500, 'other')
     a.since = since
     expect(a.get('objects', elsewhere.id)?.title).toBe('Private')
+  })
+
+  it('keeps the clock of refused changes out of the server clock', async () => {
+    const { store, app, user, a, page } = setup()
+    const elsewhere = await createPage(asUser(app, store, { username: 'partner', spaces: ['other'] }).request, builtinTypeId('other', 'page'), 'Private')
+    const note = await createPage(user.request, page, 'Note')
+    const ahead = (hours: number): Hlc => formatHlc(Date.now() + hours * 3_600_000, 0, 'phone')
+    a.outbox = [
+      // Not a member of the space.
+      { table: 'objects', id: elsewhere.id, fields: { title: { value: 'Mine now', hlc: ahead(23) } } },
+      { table: 'objects', id: 'new-in-other', spaceId: 'other', fields: { typeId: { value: builtinTypeId('other', 'page'), hlc: ahead(23) }, title: { value: 'x', hlc: ahead(23) } } },
+      // A member, but a change that is refused.
+      { table: 'objects', id: note.id, fields: { typeId: { value: builtinTypeId('other', 'page'), hlc: ahead(23) } } },
+    ]
+    expect((await a.push()).changes.map((c) => c.error)).toEqual(['not found', 'not found', 'typeId must be a type of the same space'])
+    // A later write is stamped with the server's time, not the refused changes' clocks.
+    await user.request(`/api/objects/${note.id}`, json({ ...note, title: 'Renamed' }, 'PUT'))
+    const stamped = store.syncRow('objects', note.id)!.clock.title!
+    expect(store.getObject(note.id)!.title).toBe('Renamed')
+    expect(hlcTime(stamped)).toBeLessThan(Date.now() + 60_000)
+    expect(hlcTime(store.clock.tick())).toBeLessThan(Date.now() + 60_000)
   })
 
   it('pages a big pull without missing a change made in the middle', async () => {

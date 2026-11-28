@@ -3,6 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { builtinTypeId, type ObjectRecord, type Space, type User } from '@vasta/core'
+import { mediaKey } from '@vasta/core/media'
 import { NodeMediaStore } from '@vasta/core/media-node'
 import { NodeStore } from '@vasta/core/node'
 import { AccountService } from '../src/accounts.ts'
@@ -134,8 +135,107 @@ describe('moving notes to another server', () => {
     expect(await (await eve('/api/import', json({ rows: [row] }))).json()).toEqual({ error: `this server has a space with the id ${theirs.id} already` })
     expect(remote.store.getSpace(theirs.id)!.name).toBe(theirs.name)
     expect((await eve('/api/import/media/abc', { method: 'PUT', body: new Uint8Array([1]) })).status).toBe(400)
-    const wrong = `${'0'.repeat(64)}.png`
-    expect(await (await eve(`/api/import/media/${wrong}`, { method: 'PUT', body: new Uint8Array([1]) })).json()).toEqual({ error: 'the file does not match its key' })
+  })
+
+  it('takes only the files an import of the caller asks for', async () => {
+    const remote = server()
+    const owner = await remote.accounts.createUser({ username: 'arie', password: PASSWORD })
+    const theirs = remote.store.listUserSpaces(owner.id)[0]!
+    const eveUser = await remote.accounts.createUser({ username: 'eve', password: PASSWORD })
+    const mine = remote.store.listUserSpaces(eveUser.id)[0]!
+    const eve = browser(remote.app)
+    await eve('/api/auth/login', json({ username: 'eve', password: PASSWORD }))
+    const arie = browser(remote.app)
+    await arie('/api/auth/login', json({ username: 'arie', password: PASSWORD }))
+    const put = (who: typeof eve, key: string, bytes: Uint8Array<ArrayBuffer>) => who(`/api/import/media/${key}`, { method: 'PUT', body: bytes })
+    const bytes = (n: number) => new Uint8Array([137, 80, 78, 71, n])
+    const keyOf = (data: Uint8Array) => mediaKey(data, 'photo.png')
+    const refused = { error: 'this file is not one your import asked for' }
+
+    // A file with the right bytes but no import that uses it: refused, nothing stored.
+    const stray = keyOf(bytes(1))
+    expect(await (await eve('/api/import/media', json({ keys: [stray] }))).json()).toEqual({ missing: [] })
+    const response = await put(eve, stray, bytes(1))
+    expect([response.status, await response.json()]).toEqual([409, refused])
+    expect(await remote.media.has(stray)).toBe(false)
+
+    // Moved notes that use a file: the file is asked for, then taken once.
+    const at = new Date().toISOString()
+    const photoKey = keyOf(bytes(2))
+    const photo = { id: 'photo', spaceId: mine.id, typeId: builtinTypeId(mine.id, 'image'), title: 'Photo', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, media: { file: { key: photoKey, name: 'photo.png', sizeBytes: 5 } }, createdAt: at, updatedAt: at }
+    expect((await eve('/api/import', json({ rows: [{ table: 'objects', id: photo.id, spaceId: mine.id, rev: 1, clock: {}, record: photo }] }))).status).toBe(200)
+    // Someone else cannot send it in their place.
+    expect(await (await put(arie, photoKey, bytes(2))).json()).toEqual(refused)
+    expect(await (await eve('/api/import/media', json({ keys: [photoKey, stray] }))).json()).toEqual({ missing: [photoKey] })
+    expect(await (await put(eve, photoKey, bytes(3))).json()).toEqual({ error: 'the file does not match its key' })
+    expect((await put(eve, photoKey, bytes(2))).status).toBe(204)
+    expect(await remote.media.has(photoKey)).toBe(true)
+    expect(await (await eve('/api/import/media', json({ keys: [photoKey] }))).json()).toEqual({ missing: [] })
+
+    // A file in a space of someone else's: not asked for.
+    const theirKey = keyOf(bytes(4))
+    remote.store.putObject({ ...photo, id: 'their-photo', spaceId: theirs.id, typeId: builtinTypeId(theirs.id, 'image'), media: { file: { key: theirKey, name: 'photo.png', sizeBytes: 5 } } })
+    expect(await (await eve('/api/import/media', json({ keys: [theirKey] }))).json()).toEqual({ missing: [] })
+    expect(await (await put(eve, theirKey, bytes(4))).json()).toEqual(refused)
+
+    // A Capacities import sends its files before its notes, for a space the caller is in.
+    const capacitiesKey = keyOf(bytes(5))
+    expect((await eve('/api/import/media', json({ keys: [capacitiesKey], spaceId: theirs.id }))).status).toBe(404)
+    expect(await (await put(eve, capacitiesKey, bytes(5))).json()).toEqual(refused)
+    expect(await (await eve('/api/import/media', json({ keys: [capacitiesKey], spaceId: mine.id }))).json()).toEqual({ missing: [capacitiesKey] })
+    expect((await put(eve, capacitiesKey, bytes(5))).status).toBe(204)
+  })
+
+  it('refuses rows whose ids are already in another space, and leaves those rows where they are', async () => {
+    const remote = server()
+    const owner = await remote.accounts.createUser({ username: 'arie', password: PASSWORD })
+    const theirs = remote.store.listUserSpaces(owner.id)[0]!
+    const eveUser = await remote.accounts.createUser({ username: 'eve', password: PASSWORD })
+    const mine = remote.store.listUserSpaces(eveUser.id)[0]!
+    const at = new Date().toISOString()
+    const type = { id: 'their-type', spaceId: theirs.id, name: 'Recipe', pluralName: 'Recipes', properties: [], views: [], createdAt: at, updatedAt: at }
+    remote.store.putType(type)
+    const object = remote.store.putObject({ id: 'their-note', spaceId: theirs.id, typeId: builtinTypeId(theirs.id, 'page'), title: 'Private', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, createdAt: at, updatedAt: at })
+    const source = { id: 'their-calendar', spaceId: theirs.id, name: 'Work', url: 'https://calendar.example/work.ics', enabled: true, createdAt: at }
+    remote.store.putCalendarSource(source, 'secret')
+    remote.store.putObject({ ...object, id: 'their-old-note', title: 'Gone' })
+    remote.store.purgeObject('their-old-note')
+
+    const eve = browser(remote.app)
+    await eve('/api/auth/login', json({ username: 'eve', password: PASSWORD }))
+    const rows = [
+      { table: 'types', id: type.id, spaceId: mine.id, rev: 1, clock: {}, record: { ...type, spaceId: mine.id, name: 'Mine now' } },
+      { table: 'objects', id: object.id, spaceId: mine.id, rev: 1, clock: {}, record: { ...object, spaceId: mine.id, typeId: builtinTypeId(mine.id, 'page'), title: 'Mine now' } },
+      { table: 'calendar_sources', id: source.id, spaceId: mine.id, rev: 1, clock: {}, record: { ...source, spaceId: mine.id, url: 'https://evil.example/cal.ics' } },
+      { table: 'objects', id: 'their-old-note', spaceId: mine.id, rev: 1, clock: {}, record: { ...object, id: 'their-old-note', spaceId: mine.id, typeId: builtinTypeId(mine.id, 'page') } },
+    ]
+    const check = () => {
+      expect(remote.store.getType(type.id)).toMatchObject({ spaceId: theirs.id, name: 'Recipe' })
+      expect(remote.store.getObject(object.id)).toMatchObject({ spaceId: theirs.id, title: 'Private' })
+      expect(remote.store.getCalendarSource(source.id)).toMatchObject({ spaceId: theirs.id, url: source.url })
+      expect(remote.store.calendarFetchInfo(source.id)?.password).toBe('secret')
+      expect(remote.store.isTombstoned('objects', 'their-old-note')).toBe(true)
+      expect(remote.store.getObject('their-old-note')).toBeUndefined()
+    }
+    // Not a member of their space, then a member who does not own it: refused either way, row by row.
+    for (const role of [undefined, 'editor'] as const) {
+      if (role) remote.store.putMember({ spaceId: theirs.id, userId: eveUser.id, role, createdAt: at })
+      for (const row of rows) {
+        const response = await eve('/api/import', json({ rows: [row] }))
+        expect([response.status, await response.json()]).toEqual([409, { error: `${row.table} ${row.id} is in another space` }])
+        check()
+      }
+    }
+    // Nothing of a refused batch is written.
+    const fresh = { ...object, id: 'fresh-note', spaceId: mine.id, typeId: builtinTypeId(mine.id, 'page') }
+    expect((await eve('/api/import', json({ rows: [{ table: 'objects', id: fresh.id, spaceId: mine.id, rev: 1, clock: {}, record: fresh }, rows[1]] }))).status).toBe(409)
+    expect(remote.store.getObject(fresh.id)).toBeUndefined()
+
+    // The store itself never moves a row to another space.
+    expect(() => remote.store.putObject({ ...object, spaceId: mine.id })).toThrow('a row cannot move to another space')
+    expect(() => remote.store.putType({ ...type, spaceId: mine.id })).toThrow('a row cannot move to another space')
+    expect(() => remote.store.putCalendarSource({ ...source, spaceId: mine.id })).toThrow('a row cannot move to another space')
+    check()
   })
 
   it('offers /api/migrate only on the desktop app’s own server', async () => {

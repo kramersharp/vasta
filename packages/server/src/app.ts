@@ -128,6 +128,9 @@ const fromApp = (c: Context) => c.req.header(CLIENT_HEADER) === CLIENT_VALUE
 
 /** Largest file accepted by uploads and file captures. */
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+/** How long a file an import asked for may be sent, and how many one user may have asked for at once. */
+const EXPECTED_MEDIA_MS = 24 * 3_600_000
+const MAX_EXPECTED_MEDIA = 100_000
 /** The text of a Capacities export (its media go to /import/media one by one). */
 const MAX_CAPACITIES_IMPORT_BYTES = 64 * 1024 * 1024
 
@@ -690,20 +693,48 @@ export function createApp({ store, media, now = () => new Date().toISOString(), 
       return false
     }
   }
-  /** Which of these files the server lacks. */
+  // The files an import may send, by user: those it asked for and the server lacked, for a while.
+  const expectedMedia = new Map<Id, Map<string, number>>()
+  const expecting = (userId: Id, key: string) => {
+    const until = expectedMedia.get(userId)?.get(key)
+    return until !== undefined && until > Date.now()
+  }
+  const expectMedia = (userId: Id, keys: string[]) => {
+    const now = Date.now()
+    const mine = new Map([...(expectedMedia.get(userId) ?? [])].filter(([, until]) => until > now))
+    for (const key of keys) {
+      if (mine.size >= MAX_EXPECTED_MEDIA) break
+      mine.set(key, now + EXPECTED_MEDIA_MS)
+    }
+    expectedMedia.set(userId, mine)
+  }
+  /**
+   * Which of these files the server lacks, of those an import of the caller uses: files objects
+   * point at in spaces the caller owns (moved notes, sent first), or, with `spaceId` (a Capacities
+   * import, whose notes come after their files), any file for a space the caller is in. Only these
+   * can then be sent.
+   */
   api.post('/import/media', async (c) => {
-    const body = await c.req.json<{ keys?: unknown }>().catch(() => ({}) as { keys?: unknown })
-    const keys = Array.isArray(body.keys) ? body.keys.filter(isMediaKey) : []
+    const body = await c.req.json<{ keys?: unknown; spaceId?: unknown }>().catch(() => ({}) as { keys?: unknown; spaceId?: unknown })
+    const userId = userOf(c).id
+    if (body.spaceId !== undefined && (typeof body.spaceId !== 'string' || !allowed(c, body.spaceId))) return c.json({ error: 'not found' }, 404)
+    const keys = (Array.isArray(body.keys) ? body.keys.filter(isMediaKey) : []).filter(
+      (key) => body.spaceId !== undefined || store.mediaSpaces(key).some((spaceId) => users.isOwner(userId, spaceId))
+    )
     const missing: string[] = []
     for (const key of keys) if (!(await media.has(key))) missing.push(key)
+    expectMedia(userId, missing)
     return c.json({ missing })
   })
   api.put('/import/media/:key', uploadLimit, async (c) => {
     const key = c.req.param('key')
+    const userId = userOf(c).id
     if (!isMediaKey(key)) return c.json({ error: 'not a media key' }, 400)
+    if (!expecting(userId, key)) return c.json({ error: 'this file is not one your import asked for' }, 409)
     const data = new Uint8Array(await c.req.arrayBuffer())
     if (mediaKey(data, key) !== key) return c.json({ error: 'the file does not match its key' }, 400)
     await media.put(data, key)
+    expectedMedia.get(userId)?.delete(key)
     return c.body(null, 204)
   })
 

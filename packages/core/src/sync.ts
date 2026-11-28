@@ -67,9 +67,7 @@ export class HybridClock {
    * than MAX_CLOCK_DRIFT_MS ahead of `now`: a device with a wrong clock must not win every merge.
    */
   receive(remote: Hlc, now = Date.now()): Hlc {
-    const parsed = parseHlc(remote)
-    if (!parsed) throw new ClockDriftError(`invalid HLC ${remote}`)
-    if (parsed.time > now + MAX_CLOCK_DRIFT_MS) throw new ClockDriftError(`clock too far ahead: ${remote}`)
+    const parsed = this.check(remote, now)
     const time = Math.max(this.time, parsed.time, now)
     if (time === this.time && time === parsed.time) this.counter = Math.max(this.counter, parsed.counter) + 1
     else if (time === this.time) this.counter++
@@ -78,6 +76,17 @@ export class HybridClock {
     this.time = time
     if (this.counter > MAX_COUNTER) this.bump()
     return formatHlc(this.time, this.counter, this.node)
+  }
+
+  /**
+   * What `receive` refuses, without moving the clock: check a write's HLCs first, and receive
+   * them only once the write is accepted, so a refused write leaves the clock where it was.
+   */
+  check(remote: Hlc, now = Date.now()): { time: number; counter: number; node: string } {
+    const parsed = parseHlc(remote)
+    if (!parsed) throw new ClockDriftError(`invalid HLC ${remote}`)
+    if (parsed.time > now + MAX_CLOCK_DRIFT_MS) throw new ClockDriftError(`clock too far ahead: ${remote}`)
+    return parsed
   }
 
   /** Move past an HLC already stored locally (no drift check), so the next tick sorts after it. */

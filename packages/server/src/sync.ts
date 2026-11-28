@@ -155,8 +155,9 @@ function merge(store: NodeStore, spaceIds: Set<Id>, change: SyncChange, now: () 
     if (!isObject(field) || !isHlc(field.hlc)) throw new Refused(`${name} needs a value and an hlc`)
     if (!validValue(name, field.value ?? null)) throw new Refused(`invalid value for ${name}`)
   }
-  // Every HLC first, so a clock too far ahead refuses the change before anything is written.
-  for (const { hlc } of Object.values(fields)) store.clock.receive(hlc)
+  // Every HLC first, so a clock too far ahead refuses the change before anything is written. The
+  // server clock takes them only once the change is written (below): a refused one leaves it alone.
+  for (const { hlc } of Object.values(fields)) store.clock.check(hlc)
 
   const existing = store.syncRow(table, id)
   if (existing && !spaceIds.has(existing.spaceId)) throw new Refused('not found')
@@ -207,6 +208,8 @@ function merge(store: NodeStore, spaceIds: Set<Id>, change: SyncChange, now: () 
   else if (table === 'types') store.putType(record as ObjectType, clock)
   else if (table === 'objects') store.putObject(record as ObjectRecord, clock, text?.changed ? text.ydoc : undefined)
   else store.putCalendarSource(record as SyncRecords['calendar_sources'], undefined, clock)
+  // Written with its own clock (nothing above ticks the server's), so the clock takes it only now.
+  for (const { hlc } of Object.values(fields)) store.clock.receive(hlc)
   return { lost, written: store.syncRow(table, id)! }
 }
 

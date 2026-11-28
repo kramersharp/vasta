@@ -53,6 +53,14 @@ describe('hybrid logical clock', () => {
     expect(() => clock.receive('garbage', T)).toThrow(ClockDriftError)
   })
 
+  it('checks an HLC as receive does, without moving the clock', () => {
+    const clock = new HybridClock('server')
+    expect(clock.check(formatHlc(T + MAX_CLOCK_DRIFT_MS - 1, 0, 'phone'), T)).toMatchObject({ time: T + MAX_CLOCK_DRIFT_MS - 1 })
+    expect(parseHlc(clock.tick(T))).toMatchObject({ time: T, counter: 0 })
+    expect(() => clock.check(formatHlc(T + MAX_CLOCK_DRIFT_MS + 1, 0, 'phone'), T)).toThrow(ClockDriftError)
+    expect(() => clock.check('garbage', T)).toThrow(ClockDriftError)
+  })
+
   it('observes stored HLCs without a drift check', () => {
     const clock = new HybridClock('a')
     const stored = formatHlc(T + 2 * MAX_CLOCK_DRIFT_MS, 7, 'b')

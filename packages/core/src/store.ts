@@ -422,6 +422,8 @@ export class Store {
    * any other write stamps the fields it changed with a new HLC of this store.
    */
   private syncStamp<T extends SyncTable>(table: T, spaceId: Id, before: SyncRow<T> | undefined, after: SyncRecords[T], clock?: FieldClock) {
+    // A row stays in its space: who may write it is decided by the space it is in.
+    if (before && before.spaceId !== spaceId) throw new WriteRefused('a row cannot move to another space')
     let next = clock
     if (!next) {
       for (const hlc of Object.values(before?.clock ?? {})) this.clock.observe(hlc)
@@ -458,6 +460,12 @@ export class Store {
   /** Whether a row was deleted for good; it cannot be created again under its id. */
   isTombstoned(table: SyncTable, id: Id): boolean {
     return !!this.db.prepare('SELECT 1 FROM sync_tombstones WHERE kind = ? AND id = ?').get(table, id)
+  }
+
+  /** The space a row deleted for good was in. */
+  tombstoneSpaceId(table: SyncTable, id: Id): Id | undefined {
+    const row = this.db.prepare('SELECT space_id FROM sync_tombstones WHERE kind = ? AND id = ?').get(table, id) as Row | undefined
+    return row?.space_id as string | undefined
   }
 
   private tombstone(table: SyncTable, id: Id, spaceId: Id) {
