@@ -111,7 +111,8 @@ Settings › Agents (owners of the space change it) holds, per space:
 
 Agents read these with `get_agent_settings` and never change them: only the instructions can be
 proposed, with `suggest_agent_instructions`, which captures the text in the inbox (channel
-"agent") for an owner to copy in. Instructions are what every later agent is told to follow, so an
+"agent") for an owner to copy in (refused, like `write_daily_note`, when today's note is hidden from
+agents). Instructions are what every later agent is told to follow, so an
 agent writing them would be a way for one session (or a page it read) to steer all the others.
 
 A type's **description** (its settings) is the user's own note on how its objects are written;
@@ -134,9 +135,20 @@ rich text is written to the object's Yjs document, so devices merge it with thei
 ### Formulas and rollups
 
 `create_type` and `update_type` add computed properties ([data-model.md](data-model.md#formulas)),
-checked before anything is saved: bad syntax, an unknown field or function is refused with what is
-wrong and the type's fields. They are made after the other properties of the same call, so they can
-read those (and the formulas listed before them).
+checked before anything is saved: bad syntax, an unknown field or function, and the functions only
+templates know (`ask`, `has`, `prop`) are refused with what is wrong and the type's fields. A
+formula reads one property per field, so a relation's field (`{Tasks.Hours}`) is refused when the
+relation can point to any type, or when several of its types have their own Hours; counting the
+related objects and their titles work on any relation. A rollup's field must fit its function:
+`sum` and `avg` a number, `min` and `max` a number or a date, `percent_checked` a checkbox (a
+formula by every kind of value it can give: `if({Done}, {Hours}, "n/a")` is refused for `sum`).
+A limit: a related formula that reads another relation itself (`sum({Tasks.Estimate})` where a
+task's Estimate is `sum({Parts.Hours})`) is refused, because queries read related objects one
+relation deep, so filters and sorts on it would be wrong. Known limits, not yet checked: a rollup
+over a relation to several types accepts a formula field that only one of those types defines, and
+it then gives an error once an object of another type is related (limit such relations to one type);
+the `reason` of `suggest_agent_instructions` has no length cap. They are made after the other properties of the same call,
+so they can read those (and the formulas listed before them).
 
 - `{"name":"Total","kind":"formula","formula":"{Price} * {Quantity}"}`: the expression with fields by
   name in braces, as in Type settings; a relation's field is `{Tasks.Hours}`.

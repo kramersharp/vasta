@@ -11,11 +11,18 @@ GitHub release page.
 - **Agents can add formulas and rollups to types.** `create_type` and `update_type` take a formula
   with property names (`{Price} * {Quantity}`) and refuse one that does not read, saying why. A
   rollup (`sum`, `count`, `avg`, `min`, `max` of a relation's field, or the share of related objects
-  with a box ticked) is saved as a formula you can edit in the type's settings.
+  with a box ticked) is saved as a formula you can edit in the type's settings. A relation's field
+  is refused when the relation can point to any type or several of its types have that field, since
+  a formula reads only one of them, and so is a rollup of a field whose kind does not fit.
 - **Agents can read a space's agent settings and suggest instructions.** `get_agent_settings` shows
   the instructions, whether the space is read-only for agents and its agent context.
   `suggest_agent_instructions` puts proposed instructions in your inbox to copy into Settings ›
   Agents; agents still cannot change those settings themselves.
+
+### Fixed
+
+- **A property's formula with `ask()`, `has()`, `prop()` or a template variable** is marked as not
+  working in Type settings: those only work in templates.
 
 ## 0.14.0 (2026-11-24)
 

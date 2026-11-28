@@ -4,7 +4,7 @@ import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { describe, expect, it } from 'vitest'
-import { createBuiltinTypes, newObject, newType, setNutritionEnabled, type ObjectType } from '@vasta/core'
+import { builtinTypeId, createBuiltinTypes, newObject, newType, setNutritionEnabled, type ObjectType } from '@vasta/core'
 import { NodeMediaStore } from '@vasta/core/media-node'
 import { NodeStore } from '@vasta/core/node'
 import { createApp } from '../src/app.ts'
@@ -14,7 +14,7 @@ import { asUser } from './helpers.ts'
 
 const AT = '2026-10-19T15:00:00.000Z'
 
-async function setup() {
+async function setup(clock: { now?: () => string } = {}) {
   const store = new NodeStore(':memory:')
   for (const [id, name] of [['s', 'Notes'], ['x', 'Not mine']] as const) {
     store.putSpace({ id, name, sidebar: [], createdAt: AT })
@@ -35,7 +35,7 @@ async function setup() {
   const feed = new ChangeFeed()
   const events: ChangeEvent[] = []
   feed.subscribe((e) => events.push(e))
-  const capture = new CaptureService({ store, media, feed, now: () => AT, timeZone: 'America/Sao_Paulo' })
+  const capture = new CaptureService({ store, media, feed, now: clock.now ?? (() => AT), timeZone: 'America/Sao_Paulo' })
   const app = createApp({ store, media, feed, capture, now: () => AT, webUrl: 'https://notes.example' })
   const arie = asUser(app, store, { username: 'arie', spaces: ['s'] })
   const connect = async (secret?: string) => {
@@ -525,6 +525,165 @@ describe('MCP endpoint', () => {
     expect(store.getType(project.id)).toEqual(before)
     // Setting a formula's value stays refused.
     await expect(call('update_object', { id: house.id, properties: { Spent: 1 } })).rejects.toThrow('could not set Spent')
+  })
+
+  it('refuses a field read through a relation when several of its target types have it', async () => {
+    const { call } = await setup()
+    await call('create_type', { name: 'Chore', properties: [{ name: 'Hours', kind: 'number' }] })
+    await call('create_type', { name: 'Errand', properties: [{ name: 'Hours', kind: 'number' }] })
+    await call('create_type', { name: 'Idea', properties: [{ name: 'Score', kind: 'number' }] })
+    await call('create_type', {
+      name: 'Plan',
+      properties: [
+        { name: 'Anything', kind: 'relation', multiple: true },
+        { name: 'Work', kind: 'relation', to: ['Chore', 'Errand'], multiple: true },
+        { name: 'Mixed', kind: 'relation', to: ['Chore', 'Idea'], multiple: true },
+      ],
+    })
+    // A relation to any type: a type made later with its own Hours would be left out, so its fields are refused.
+    await expect(call('update_type', { type: 'Plan', properties: [{ name: 'X', kind: 'rollup', relation: 'Anything', property: 'Hours', fn: 'sum' }] })).rejects.toThrow(/Anything can point to any type/)
+    await expect(call('update_type', { type: 'Plan', properties: [{ name: 'X', kind: 'rollup', relation: 'Anything', property: 'Score', fn: 'sum' }] })).rejects.toThrow(/Anything can point to any type/)
+    await expect(call('update_type', { type: 'Plan', properties: [{ name: 'X', kind: 'formula', formula: 'max({Anything.Score})' }] })).rejects.toThrow(/Anything can point to any type/)
+    await expect(call('update_type', { type: 'Plan', properties: [{ name: 'X', kind: 'rollup', relation: 'Work', property: 'Hours', fn: 'sum' }] })).rejects.toThrow(/Work\.Hours.*Chore.*Errand/)
+    await expect(call('update_type', { type: 'Plan', properties: [{ name: 'X', kind: 'formula', formula: 'max({Work.Hours}) + 1' }] })).rejects.toThrow(/Work\.Hours/)
+    // One target type with the field: fine; counts and titles are never ambiguous.
+    const ok = await call('update_type', {
+      type: 'Plan',
+      properties: [
+        { name: 'Mixed hours', kind: 'rollup', relation: 'Mixed', property: 'Hours', fn: 'sum' },
+        { name: 'Work count', kind: 'rollup', relation: 'Work' },
+        { name: 'Work titles', kind: 'formula', formula: 'join({Work.Title})' },
+        { name: 'All count', kind: 'rollup', relation: 'Anything' },
+        { name: 'All titles', kind: 'formula', formula: 'join({Anything.Title})' },
+      ],
+    })
+    expect(ok.properties.map((p: { name: string }) => p.name)).toEqual(expect.arrayContaining(['Mixed hours', 'Work count', 'Work titles', 'All count', 'All titles']))
+  })
+
+  it('refuses rollups of formulas that may give another kind of value', async () => {
+    const { call } = await setup()
+    await call('create_type', {
+      name: 'Chore',
+      properties: [
+        { name: 'Hours', kind: 'number' },
+        { name: 'Done', kind: 'checkbox' },
+        { name: 'Maybe hours', kind: 'formula', formula: 'if({Done}, {Hours}, "n/a")' },
+        { name: 'Text first', kind: 'formula', formula: 'if({Done}, "n/a", {Hours})' },
+        { name: 'Deep', kind: 'formula', formula: '{Maybe hours}' },
+        { name: 'Sure hours', kind: 'formula', formula: 'if({Done}, {Hours}, 0)' },
+        { name: 'Done hours', kind: 'formula', formula: 'if({Done}, {Hours})' },
+        { name: 'Ticked', kind: 'formula', formula: 'if({Done}, true, false)' },
+        { name: 'Maybe ticked', kind: 'formula', formula: 'if({Hours} > 1, {Done}, "no")' },
+      ],
+    })
+    await call('create_type', { name: 'Plan', properties: [{ name: 'Chores', kind: 'relation', to: ['Chore'], multiple: true }] })
+    const rollup = (property: string, fn: string) => call('update_type', { type: 'Plan', properties: [{ name: `${fn} ${property}`, kind: 'rollup', relation: 'Chores', property, fn }] })
+    await expect(rollup('Maybe hours', 'sum')).rejects.toThrow(/"Maybe hours" can give .*number.*text/)
+    await expect(rollup('Text first', 'sum')).rejects.toThrow(/"Text first" can give/)
+    await expect(rollup('Deep', 'avg')).rejects.toThrow(/"Deep" can give/)
+    await expect(rollup('Maybe ticked', 'percent_checked')).rejects.toThrow(/"Maybe ticked" can give/)
+    // Every branch a number (or nothing), or a checkbox: saved; counting reads any.
+    for (const [property, fn] of [['Sure hours', 'sum'], ['Done hours', 'max'], ['Ticked', 'percent_checked'], ['Maybe hours', 'count']] as const) await rollup(property, fn)
+  })
+
+  it('refuses rollups of a related formula that reads through another relation', async () => {
+    const { call } = await setup()
+    await call('create_type', { name: 'Part', properties: [{ name: 'Hours', kind: 'number' }] })
+    await call('create_type', {
+      name: 'Job',
+      properties: [
+        { name: 'Parts', kind: 'relation', to: ['Part'], multiple: true },
+        { name: 'Own', kind: 'number' },
+        { name: 'Estimate', kind: 'formula', formula: 'sum({Parts.Hours})' },
+        { name: 'Part names', kind: 'formula', formula: 'join({Parts})' },
+        { name: 'Padded', kind: 'formula', formula: '{Estimate} + 1' },
+        { name: 'Double', kind: 'formula', formula: '{Own} * 2' },
+      ],
+    })
+    await call('create_type', { name: 'Project', properties: [{ name: 'Jobs', kind: 'relation', to: ['Job'], multiple: true }] })
+    const add = (property: Record<string, unknown>) => call('update_type', { type: 'Project', properties: [{ name: 'X', ...property }] })
+    await expect(add({ kind: 'rollup', relation: 'Jobs', property: 'Estimate', fn: 'sum' })).rejects.toThrow(/Job's "Estimate" reads another relation.*queries read one/)
+    await expect(add({ kind: 'rollup', relation: 'Jobs', property: 'Padded', fn: 'max' })).rejects.toThrow(/reads another relation/)
+    await expect(add({ kind: 'formula', formula: 'join({Jobs.Part names})' })).rejects.toThrow(/reads another relation/)
+    // A related formula of its own fields is fine.
+    await add({ kind: 'rollup', relation: 'Jobs', property: 'Double', fn: 'sum' })
+  })
+
+  it('refuses rollups of fields whose kind does not fit, and related text blocks', async () => {
+    const { store, call } = await setup()
+    await call('create_type', { name: 'Chore', properties: [{ name: 'Hours', kind: 'number' }, { name: 'Label', kind: 'text' }, { name: 'Due', kind: 'date' }, { name: 'Done', kind: 'checkbox' }, { name: 'Twice', kind: 'formula', formula: '{Hours} * 2' }] })
+    await call('create_type', { name: 'Plan', properties: [{ name: 'Chores', kind: 'relation', to: ['Chore'], multiple: true }, { name: 'Anything', kind: 'relation', multiple: true }] })
+    const notes = store.listTypes('s').find((t) => t.name === 'Chore')!.properties.find((p) => p.kind === 'rich-text')!
+    const rollup = (property: string, fn: string, relation = 'Chores') => call('update_type', { type: 'Plan', properties: [{ name: `${fn} ${property}`, kind: 'rollup', relation, property, fn }] })
+    await expect(rollup('Label', 'sum')).rejects.toThrow('sum needs a number; "Label" is text')
+    await expect(rollup('Label', 'avg')).rejects.toThrow('avg needs a number')
+    await expect(rollup('Done', 'sum')).rejects.toThrow('sum needs a number; "Done" is checkbox')
+    await expect(rollup('Label', 'max')).rejects.toThrow('max needs a number or a date')
+    await expect(rollup('Hours', 'percent_checked')).rejects.toThrow('percent_checked needs a checkbox; "Hours" is number')
+    await expect(rollup(notes.name, 'count')).rejects.toThrow(/Text blocks/)
+    // Unrestricted relations: refused before the kind matters.
+    await expect(rollup('Hours', 'percent_checked', 'Anything')).rejects.toThrow(/can point to any type/)
+    await expect(rollup('Label', 'sum', 'Anything')).rejects.toThrow(/can point to any type/)
+    // A related text block by id, written by hand, is refused like one of the type's own.
+    await expect(call('update_type', { type: 'Plan', properties: [{ name: 'X', kind: 'formula', formula: `count({Chores.${notes.id}})` }] })).rejects.toThrow(/Text blocks/)
+    // Built-in fields of the related objects are checked the same way.
+    await expect(rollup('Title', 'sum')).rejects.toThrow('sum needs a number; "Title" is text')
+    await expect(rollup('Title', 'percent_checked')).rejects.toThrow('percent_checked needs a checkbox; "Title" is text')
+    await expect(rollup('Created', 'avg')).rejects.toThrow('avg needs a number; "Created" is date')
+    for (const [property, fn] of [['Created', 'max'], ['Date', 'min'], ['Title', 'count']] as const) await rollup(property, fn)
+    // What fits is saved: a formula giving a number sums, dates have a max, anything counts.
+    for (const [property, fn] of [['Hours', 'sum'], ['Twice', 'avg'], ['Due', 'max'], ['Hours', 'min'], ['Done', 'percent_checked'], ['Label', 'count']] as const) await rollup(property, fn)
+  })
+
+  it('refuses template-only functions in property formulas', async () => {
+    const { call } = await setup()
+    await expect(call('create_type', { name: 'Meeting', properties: [{ name: 'Who', kind: 'formula', formula: 'ask("Name")' }] })).rejects.toThrow('only known in templates')
+    await expect(call('create_type', { name: 'Meeting', properties: [{ name: 'Has', kind: 'formula', formula: 'has("Due")' }] })).rejects.toThrow('only known in templates')
+    await expect(call('create_type', { name: 'Meeting', properties: [{ name: 'Me', kind: 'formula', formula: 'me' }] })).rejects.toThrow('only known in templates')
+  })
+
+  it('does not put suggested instructions in a daily note hidden from agents', async () => {
+    const { store, call, app } = await setup()
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    const written = await call('write_daily_note', { markdown: 'First entry' })
+    await call('create_object', { type: 'Page', title: 'Tagged', tags: ['private'] })
+    const privateTag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'private')!
+    store.putObject({ ...store.getObject(written.id)!, tagIds: [privateTag.id] })
+    expect((await owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hiddenTagIds: [privateTag.id] }) })).status).toBe(200)
+    await expect(call('write_daily_note', { markdown: 'More' })).rejects.toThrow('hidden from agents')
+    await expect(call('suggest_agent_instructions', { instructions: 'Read About me first.' })).rejects.toThrow('hidden from agents')
+    expect(JSON.stringify(store.getObject(written.id)!.content)).not.toContain('Read About me first')
+  })
+
+  it('writes a suggestion into the day it checked, even when the clock passes midnight', async () => {
+    // 23:59:59 in São Paulo on Oct 19; every later reading of the clock is past midnight.
+    let reads = 0
+    const { store, call, app } = await setup({ now: () => (reads++ === 0 ? '2026-10-20T02:59:59.000Z' : '2026-10-20T03:00:30.000Z') })
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    await call('create_object', { type: 'Page', title: 'Tagged', tags: ['private'] })
+    const privateTag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'private')!
+    const daily = store.getType(builtinTypeId('s', 'daily-note'))!
+    const next = store.putObject(newObject(daily, { title: 'Oct 20', date: { start: '2026-10-20T00:00:00.000Z', resolution: 'day' }, tagIds: [privateTag.id] }, 'oct-20', AT))
+    expect((await owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hiddenTagIds: [privateTag.id] }) })).status).toBe(200)
+    reads = 0
+    const suggested = await call('suggest_agent_instructions', { instructions: 'Read About me first.' })
+    expect(JSON.stringify(store.getObject(next.id)!.content)).not.toContain('Read About me first')
+    const written = store.getObject(suggested.dailyNoteId)!
+    expect(written.date?.start).toBe('2026-10-19T00:00:00.000Z')
+    expect(JSON.stringify(written.content)).toContain('Read About me first')
+  })
+
+  it('does not make today’s note for a suggestion when its template would hide it from agents', async () => {
+    const { store, call, app } = await setup()
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    await call('create_object', { type: 'Page', title: 'Tagged', tags: ['private'] })
+    const privateTag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'private')!
+    const daily = store.getType(builtinTypeId('s', 'daily-note'))!
+    store.putObject(newObject(daily, { title: 'Day', tagIds: [privateTag.id], template: { kind: 'template', name: 'Day', default: true } }, 'day-template', AT))
+    expect((await owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hiddenTagIds: [privateTag.id] }) })).status).toBe(200)
+    expect((await call('get_daily_note')).id).toBeNull()
+    await expect(call('suggest_agent_instructions', { instructions: 'Read About me first.' })).rejects.toThrow('hidden from agents')
+    expect(store.findObjectOnDay(daily.id, '2026-10-19')).toBeUndefined()
   })
 
   it('reads the agent settings and suggests instructions without applying them', async () => {

@@ -18,6 +18,7 @@ import {
   tagPathParts,
   addDays,
   applyTemplate,
+  dailyNoteId,
   defaultTemplate,
   findTemplate,
   templateAsks,
@@ -27,10 +28,13 @@ import {
   CommentError,
   addComment,
   commentsOf,
+  relationFields,
   checkFormula,
   evaluateFormula,
   findPerson,
   formulaFromNames,
+  fieldItemKind,
+  formulaKinds,
   formulaText,
   formulaToNames,
   habitDayValue,
@@ -250,6 +254,15 @@ export const AGENT_PROPERTY_KINDS = ['text', 'rich-text', 'number', 'checkbox', 
  * count the items of a list that equal a value.
  */
 export const ROLLUP_FUNCTIONS = ['count', 'sum', 'avg', 'min', 'max', 'percent_checked'] as const
+
+/** The kinds of field each rollup function reads (a formula's by the kind of value it gives); count reads any. */
+const ROLLUP_FIELD_KINDS: Partial<Record<(typeof ROLLUP_FUNCTIONS)[number], string[]>> = {
+  sum: ['number'],
+  avg: ['number'],
+  min: ['number', 'date'],
+  max: ['number', 'date'],
+  percent_checked: ['checkbox'],
+}
 
 /** A property described in words (create_type, update_type). */
 export interface AgentPropertyInput {
@@ -592,6 +605,13 @@ export class AgentTools {
     const expression = formulaFromNames(text, type, types)
     const problem = checkFormula(expression, type, types)
     if (problem) throw new AgentError(`the formula "${name}" (${text}) does not work: ${problem}. Fields of ${type.name}: ${type.properties.filter((p) => p.kind !== 'rich-text').map((p) => p.name).join(', ') || 'none'}; a relation's with {Relation.Field}`)
+    // A formula keeps one property per field read through a relation: the relation must point to
+    // types the agent can name, one of which has the field, or other types' values would be left out.
+    for (const read of relationFields(expression, type, types)) {
+      if (read.anyType) throw new AgentError(this.anyTypeProblem(name, read.relation, read.field))
+      if (read.readsRelation) throw new AgentError(`the formula "${name}" (${text}) cannot read {${read.field}}: ${read.readsRelation} reads another relation, and queries read one relation deep, so filters and sorts on it would be wrong. Formulas and rollups over a related formula that reads another relation are not supported for agents; read that relation's own fields instead`)
+      if (read.types.length > 1) throw new AgentError(`the formula "${name}" (${text}) cannot read {${read.field}}: ${read.types.join(', ')} each have their own ${read.field.slice(read.relation.length + 1)}, and a formula reads only one of them. Use a relation that points to one of these types (the user can limit ${read.relation}'s types in Type settings)`)
+    }
     return { id: randomUUID(), name, ...(input.description?.trim() ? { description: input.description.trim() } : {}), kind: 'formula', expression }
   }
 
@@ -607,11 +627,31 @@ export class AgentTools {
       throw new AgentError(`the rollup "${name}" needs "property", a field of the objects ${relation.name} points to`)
     }
     const field = `{${relation.name}.${input.property.trim()}}`
+    if (relation.kind === 'relation' && !relation.targetTypeIds.length) throw new AgentError(this.anyTypeProblem(name, relation.name, `${relation.name}.${input.property.trim()}`))
+    // The field's kind must fit what the rollup does (a sum of text would be saved and read empty).
+    const targets = relation.targetTypeIds.flatMap((id) => (id === type.id ? [type] : (this.store.getType(id) ?? [])))
+    const matches = targets.flatMap((t) => t.properties).filter((p) => fold(p.name) === fold(input.property!))
+    const target = matches.find((p) => p.kind !== 'rich-text') ?? matches[0]
+    if (target?.kind === 'rich-text') throw new AgentError(`the rollup "${name}" cannot read "${target.name}": Text blocks like “${target.name}” can't be used in formulas`)
+    const needs = ROLLUP_FIELD_KINDS[fn]
+    if (needs) {
+      // Resolved as the saved formula will read it: properties, formulas by the value they give, and
+      // built-in fields (Title, Created, Date…). One that does not resolve is reported by checkFormula.
+      const types = [...this.store.listTypes(type.spaceId).filter((t) => t.id !== type.id && !t.deletedAt), type]
+      // A formula's every possible value must fit (`if({Done}, {Hours}, "n/a")` can give text).
+      if (target?.kind === 'formula') {
+        const kinds = formulaKinds(target, types)
+        if (!kinds || kinds.some((k) => !needs.includes(k))) throw new AgentError(`${fn} needs ${needs.map((k) => `a ${k}`).join(' or ')}; "${target.name}" can give ${kinds ? kinds.join(' or ') : 'values whose kind cannot be told'}`)
+      }
+      const kind = fieldItemKind(formulaFromNames(field, type, types).slice(1, -1), type, types)
+      if (kind && !needs.includes(kind)) throw new AgentError(`${fn} needs ${needs.map((k) => `a ${k}`).join(' or ')}; "${input.property.trim()}" is ${kind}`)
+    }
     if (fn !== 'percent_checked') return `${fn}(${field})`
-    const targets = relation.targetTypeIds.map((id) => (id === type.id ? type : this.store.getType(id)))
-    const target = targets.flatMap((t) => t?.properties ?? []).find((p) => fold(p.name) === fold(input.property!))
-    if (target && target.kind !== 'checkbox') throw new AgentError(`percent_checked needs a checkbox; "${target.name}" is ${target.kind}`)
     return `if(count(${field}) > 0, round(sum(${field}) / count(${field}) * 100))`
+  }
+
+  private anyTypeProblem(name: string, relation: string, field: string) {
+    return `the formula "${name}" cannot read {${field}}: ${relation} can point to any type, and a formula reads the field of one type only, so the objects of other types (and of types made later) would be left out. Use a relation limited to the types it points to (the user can set ${relation}'s types in Type settings); counting {${relation}} works on any`
   }
 
   /** What every object of a type must have besides its required properties (marked on them), if anything. */
@@ -1059,6 +1099,18 @@ export class AgentTools {
     const note = writeDailyText(this.store, space.id, day, this.options.now(), blocks)
     this.changed(note)
     return { day, ...this.getObject(note.id) }
+  }
+
+  /**
+   * Refuse to write into a day's note that is hidden from agents (it has a hidden tag), or that
+   * would be: a note made now gets its default template's tags.
+   */
+  private assertDailyNoteVisible(spaceId: Id, day: string) {
+    const typeId = builtinTypeId(spaceId, 'daily-note')
+    const existing = this.store.findObjectOnDay(typeId, day)
+    const template = existing ? undefined : defaultTemplate(this.store.listTemplates(spaceId), typeId)
+    const note = existing ?? (template ? { id: dailyNoteId(spaceId, day), spaceId, tagIds: template.tagIds } : undefined)
+    if (note && !this.visible(note)) throw new AgentError(`the daily note of ${day} is hidden from agents`)
   }
 
   /**
@@ -1612,8 +1664,17 @@ export class AgentTools {
     if (!text) throw new AgentError('instructions are required')
     if (text.length > MAX_AGENT_INSTRUCTIONS) throw new AgentError(`instructions are at most ${MAX_AGENT_INSTRUCTIONS} characters`)
     const reason = input.reason?.trim()
+    // The day is picked once: checked here, and again as the note is written, in the same
+    // transaction (the settings may have changed meanwhile), so a call at midnight cannot land in
+    // the next day's note unchecked.
+    const day = this.captures.today()
+    this.assertDailyNoteVisible(space.id, day)
     const note = [`Suggested instructions for agents in ${space.name}, to copy into Settings › Agents if you agree (nothing was changed):`, ...(reason ? [`Why: ${reason}`] : []), text].join('\n\n')
-    const result = await this.captures.note({ text: note, spaceId: space.id, channel: 'agent', saveLinks: false })
+    const before = () => {
+      this.hiddenTagCache.delete(space.id)
+      this.assertDailyNoteVisible(space.id, day)
+    }
+    const result = await this.captures.note({ text: note, spaceId: space.id, channel: 'agent', saveLinks: false, day, before })
     return { applied: false, dailyNoteId: result.dailyNote!.id, url: this.url(result.dailyNote!.id) }
   }
 
