@@ -205,11 +205,15 @@ export function findOrCreateDailyNote(store: Store, spaceId: Id, day: string, at
   return { note: store.putObject(note, clock, text), created: true }
 }
 
-/** Run a query of a space. `parentId` is the object it is embedded in (the `parent` variable), never listed itself. */
+/**
+ * Run a query of a space. `parentId` is the object it is embedded in (the `parent` variable), never
+ * listed itself. `canSee`: which related objects filters, sorts and formulas may read through a
+ * relation or a tag (agents: not those hidden from them); all of the space's when not given.
+ */
 export function querySpace(
   store: Store,
   spaceId: Id,
-  input: { query: QueryDef; parentId?: Id; today?: string; timeZone?: string; me?: Id; people?: Person[] },
+  input: { query: QueryDef; parentId?: Id; today?: string; timeZone?: string; me?: Id; people?: Person[]; canSee?: (object: ObjectSummary) => boolean },
   now: IsoDateTime
 ): ObjectSummary[] {
   const types = new Map(store.listTypes(spaceId).map((t) => [t.id, t]))
@@ -232,7 +236,7 @@ export function querySpace(
   const relations = queryRelations(input.query, types.values())
   if (relations.size) {
     const ids = relatedIds(candidates, relations)
-    for (let i = 0; i < ids.length; i += 500) for (const o of store.getObjectSummaries(ids.slice(i, i + 500))) if (o.spaceId === spaceId) related.set(o.id, o)
+    for (let i = 0; i < ids.length; i += 500) for (const o of store.getObjectSummaries(ids.slice(i, i + 500))) if (o.spaceId === spaceId && (input.canSee?.(o) ?? true)) related.set(o.id, o)
   }
   // Nested tags: a filter on #recipe takes what is tagged with its sub-tags too.
   const tagParents = new Map(store.listObjects(builtinTypeId(spaceId, 'tag')).flatMap((t) => (t.parentId ? [[t.id, t.parentId] as const] : [])))
