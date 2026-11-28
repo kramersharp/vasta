@@ -263,6 +263,19 @@ describe('views and groups name nothing hidden from agents', () => {
     await expect(call('create_view', { type: 'Book', name: 'X', where: [{ field: 'Author', operator: 'is', value: '(hidden)' }] })).rejects.toThrow('no object "(hidden)"')
   })
 
+  it('list_views redacts trashed targets and targets in spaces the user is not in', async () => {
+    const { store, call } = await hiddenTargets()
+    store.putSpace({ id: 'other', name: 'Other', sidebar: [], createdAt: AT })
+    for (const type of createBuiltinTypes('other', AT)) store.putType(type)
+    store.putObject(newObject(store.getType(builtinTypeId('other', 'page'))!, { title: 'Elsewhere' }, 'elsewhere', AT))
+    store.putObject({ ...store.getObject('tolkien')!, deletedAt: AT })
+    const book = store.getType('book')!
+    const filter = { kind: 'group' as const, operator: 'and' as const, items: [{ kind: 'filter' as const, field: 'author', operator: 'is' as const, value: { kind: 'literal' as const, value: ['tolkien', 'elsewhere'] } }] }
+    store.putType({ ...book, views: [...book.views, { id: 'w', name: 'Gone', layout: 'list', filter }] })
+    const view = (await call('list_views', { type: 'Book' })).find((v: { id: string }) => v.id === 'w')
+    expect(view.where).toEqual([{ field: 'Author', operator: 'is', value: ['(hidden)', '(hidden)'] }])
+  })
+
   it('query groups objects whose related object is hidden under no value', async () => {
     const { store, call } = await hiddenTargets()
     store.putObject({ ...store.getObject('dune')!, props: { ...store.getObject('dune')!.props, author: { kind: 'relation', value: ['herbert'] } } })
@@ -273,6 +286,18 @@ describe('views and groups name nothing hidden from agents', () => {
       [null, ['Dune', 'Foundation', 'Untitled']],
     ])
     expect(JSON.stringify(grouped)).not.toContain('Herbert')
+  })
+
+  it('query groups objects whose related object is trashed or in a space the user is not in under no value', async () => {
+    const { store, call } = await hiddenTargets()
+    store.putSpace({ id: 'other', name: 'Other', sidebar: [], createdAt: AT })
+    for (const type of createBuiltinTypes('other', AT)) store.putType(type)
+    store.putObject(newObject(store.getType(builtinTypeId('other', 'page'))!, { title: 'Elsewhere' }, 'elsewhere', AT))
+    store.putObject({ ...store.getObject('tolkien')!, deletedAt: AT })
+    store.putObject({ ...store.getObject('dune')!, props: { ...store.getObject('dune')!.props, author: { kind: 'relation', value: ['elsewhere'] } } })
+    store.putObject({ ...store.getObject('hobbit')!, props: { ...store.getObject('hobbit')!.props, author: { kind: 'relation', value: ['tolkien'] } } })
+    const grouped = await call('query', { types: ['Book'], groupBy: 'Author' })
+    expect(grouped.groups.map((g: { value: string | null }) => g.value)).toEqual([null])
   })
 })
 

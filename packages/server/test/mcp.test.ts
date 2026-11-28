@@ -727,6 +727,51 @@ describe('MCP endpoint', () => {
     await expect(call('update_object', { id: house.id, properties: { Spent: 1 } })).rejects.toThrow('could not set Spent')
   })
 
+  it('computes formulas for agents from the related objects they may see', async () => {
+    const { store, call, app } = await setup()
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    await call('create_type', { name: 'Job', properties: [{ name: 'Secret', kind: 'text' }, { name: 'Hours', kind: 'number' }] })
+    await call('create_type', { name: 'Project', properties: [{ name: 'Jobs', kind: 'relation', to: ['Job'], multiple: true }] })
+    await call('create_object', { type: 'Job', title: 'Open job', properties: { Secret: 'public', Hours: 1 } })
+    await call('create_object', { type: 'Job', title: 'Hidden job', properties: { Secret: 'classified', Hours: 5 }, tags: ['private'] })
+    const both = await call('create_object', { type: 'Project', title: 'Both', properties: { Jobs: ['Open job', 'Hidden job'] } })
+    await call('create_object', { type: 'Project', title: 'Hidden only', properties: { Jobs: ['Hidden job'] } })
+    await call('create_object', { type: 'Project', title: 'Open only', properties: { Jobs: ['Open job'] } })
+    const privateTag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'private')!
+    const settings = (body: unknown) => owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    expect((await settings({ hiddenTagIds: [privateTag.id] })).status).toBe(200)
+    // Added after the job is hidden: an agent writing a formula must not read through to it.
+    await call('update_type', {
+      type: 'Project',
+      properties: [
+        { name: 'Secrets', kind: 'formula', formula: 'join({Jobs.Secret})' },
+        { name: 'Names', kind: 'formula', formula: 'join({Jobs})' },
+        { name: 'Spent', kind: 'rollup', relation: 'Jobs', property: 'Hours', fn: 'sum' },
+      ],
+    })
+    const read = await call('get_object', { id: both.id })
+    expect(read.properties).toMatchObject({ Secrets: 'public', Names: 'Open job', Spent: 1 })
+    expect(JSON.stringify(read)).not.toContain('classified')
+    expect(JSON.stringify(read)).not.toContain('Hidden job')
+
+    const titles = (result: { objects: { title: string }[] }) => result.objects.map((o) => o.title)
+    expect(titles(await call('query', { types: ['Project'], where: [{ field: 'Secrets', operator: 'contains', value: 'classified' }] }))).toEqual([])
+    expect(titles(await call('query', { types: ['Project'], where: [{ field: 'Spent', operator: 'gt', value: 2 }] }))).toEqual([])
+    expect(titles(await call('query', { types: ['Project'], where: [{ field: 'Jobs.Secret', operator: 'contains', value: 'classified' }] }))).toEqual([])
+    // Hidden only reads 0 for agents, the least; with the hidden job it would be 5, above Open only.
+    expect(titles(await call('query', { types: ['Project'], sort: [{ field: 'Spent', direction: 'asc' }] }))[0]).toBe('Hidden only')
+
+    // The app still reads every related object for the user.
+    const project = store.listTypes('s').find((t) => t.name === 'Project')!
+    const spent = project.properties.find((p) => p.name === 'Spent')!
+    const res = await owner.request('/api/spaces/s/query', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ query: { typeIds: [project.id], filter: { kind: 'group', operator: 'and', items: [{ kind: 'filter', field: spent.id, operator: 'gt', value: { kind: 'literal', value: 2 } }] } } }),
+    })
+    expect(((await res.json()) as { title: string }[]).map((o) => o.title).sort()).toEqual(['Both', 'Hidden only'])
+  })
+
   it('refuses a field read through a relation when several of its target types have it', async () => {
     const { call } = await setup()
     await call('create_type', { name: 'Chore', properties: [{ name: 'Hours', kind: 'number' }] })
