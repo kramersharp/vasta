@@ -209,11 +209,14 @@ export function findOrCreateDailyNote(store: Store, spaceId: Id, day: string, at
  * Run a query of a space. `parentId` is the object it is embedded in (the `parent` variable), never
  * listed itself. `canSee`: which related objects filters, sorts and formulas may read through a
  * relation or a tag (agents: not those hidden from them); all of the space's when not given.
+ * `tiesById`: objects the sort ranks equal come in id order instead of latest change first, so
+ * the order holds while the objects change (agents page through results with offsets; the app's
+ * views keep the latest change first).
  */
 export function querySpace(
   store: Store,
   spaceId: Id,
-  input: { query: QueryDef; parentId?: Id; today?: string; timeZone?: string; me?: Id; people?: Person[]; canSee?: (object: ObjectSummary) => boolean },
+  input: { query: QueryDef; parentId?: Id; today?: string; timeZone?: string; me?: Id; people?: Person[]; canSee?: (object: ObjectSummary) => boolean; tiesById?: boolean },
   now: IsoDateTime
 ): ObjectSummary[] {
   const types = new Map(store.listTypes(spaceId).map((t) => [t.id, t]))
@@ -230,6 +233,8 @@ export function querySpace(
   if (input.query.typeIds.length && !typeIds.length) candidates = []
   else if (bounds.created || bounds.updated) candidates = store.listObjectsWithin(spaceId, typeIds, bounds)
   else candidates = typeIds.length ? typeIds.flatMap((typeId) => store.listObjects(typeId)) : store.listSpaceObjects(spaceId)
+  // The sort is stable: equal objects keep this order.
+  if (input.tiesById) candidates.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   // Filters on a related object's field (`author.country`), and formulas that read through
   // relations or tags, read the objects they point to.
   const related = new Map<Id, ObjectSummary>()

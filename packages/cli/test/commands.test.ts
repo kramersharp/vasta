@@ -87,6 +87,14 @@ describe('vasta CLI', () => {
     expect(await vasta(['search', 'agents'])).toBe(`Write the agent docs  · Task  ${id}`)
     expect(await vasta(['query', '--type', 'Task', '--where', 'status is Done'])).toBe(`Write the agent docs  · Task  ${id}`)
     expect(JSON.parse(await vasta(['query', '--type', 'Task', '--where', 'status is To do', '--json'])).total).toBe(0)
+    expect(await vasta(['query', '--type', 'Task', '--where', 'status is Done', '--fields', 'Status,Priority'])).toBe(`Write the agent docs  · Task  ${id}\n    Status: Done · Priority: High`)
+    // Text fields follow, indented, as Markdown.
+    expect(await vasta(['query', '--type', 'Task', '--where', 'status is Done', '--fields', 'Status,Notes'])).toBe(
+      [`Write the agent docs  · Task  ${id}`, '    Status: Done', '    Notes:', '      For **agents**.', '', '      - step one', '      - step two'].join('\n')
+    )
+    await vasta(['new', 'Task', 'Second'])
+    expect(await vasta(['query', '--type', 'Task', '--sort', 'title', '--limit', '1'])).toMatch(/^Second  · Task  \S+\n… 1 more \(--offset 1\)$/)
+    expect(await vasta(['query', '--type', 'Task', '--sort', 'title', '--limit', '1', '--offset', '1'])).toBe(`Write the agent docs  · Task  ${id}`)
     expect(await vasta(['capture', 'Buy', 'coffee'])).toMatch(/^Captured into today's note: https:\/\/notes\.example\/o\//)
     await vasta(['append', 'today', 'Evening notes'])
     const today = await vasta(['today'])
