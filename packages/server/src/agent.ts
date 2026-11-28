@@ -9,6 +9,7 @@ import {
   SOURCE_PROPERTY_ID,
   hiddenByTags,
   hiddenTagSet,
+  MAX_AGENT_INSTRUCTIONS,
   typeRuleProblems,
   COLOR_NAMES,
   childTag,
@@ -26,8 +27,10 @@ import {
   CommentError,
   addComment,
   commentsOf,
+  checkFormula,
   evaluateFormula,
   findPerson,
+  formulaFromNames,
   formulaText,
   formulaToNames,
   habitDayValue,
@@ -239,7 +242,14 @@ export interface AgentOptions {
   insistent?: InsistentReminders
 }
 
-export const AGENT_PROPERTY_KINDS = ['text', 'rich-text', 'number', 'checkbox', 'url', 'date', 'select', 'person', 'relation'] as const
+export const AGENT_PROPERTY_KINDS = ['text', 'rich-text', 'number', 'checkbox', 'url', 'date', 'select', 'person', 'relation', 'formula', 'rollup'] as const
+
+/**
+ * What a rollup does with a relation's objects; each is written as a formula (formula.ts reads a
+ * relation's field one level deep). A status's "done" share is not among them: formulas cannot
+ * count the items of a list that equal a value.
+ */
+export const ROLLUP_FUNCTIONS = ['count', 'sum', 'avg', 'min', 'max', 'percent_checked'] as const
 
 /** A property described in words (create_type, update_type). */
 export interface AgentPropertyInput {
@@ -254,6 +264,12 @@ export interface AgentPropertyInput {
   to?: string[]
   /** A date with a time of day. */
   withTime?: boolean
+  /** A formula's expression, with fields by name in braces: `{Price} * {Quantity}`, `sum({Tasks.Hours})`. */
+  formula?: string
+  /** A rollup: the relation (by name), a property of the objects it points to, and what to compute. */
+  relation?: string
+  property?: string
+  fn?: (typeof ROLLUP_FUNCTIONS)[number]
 }
 
 export interface AgentTypeInput {
@@ -547,10 +563,55 @@ export class AgentTools {
       if (rules) type.rules = rules
       else delete type.rules
     }
-    for (const property of input.properties ?? []) {
-      if (type.properties.some((p) => fold(p.name) === fold(property.name ?? ''))) throw new AgentError(`${type.name} already has a property "${property.name}"`)
-      type.properties.push(this.propertyDef(type.spaceId, property))
+    const added = input.properties ?? []
+    added.forEach((property, i) => {
+      const taken = [...type.properties.map((p) => p.name), ...added.slice(0, i).map((p) => p.name ?? '')]
+      if (taken.some((name) => fold(name) === fold(property.name ?? ''))) throw new AgentError(`${type.name} already has a property "${property.name}"`)
+    })
+    // Formulas and rollups are made after the other properties, so they can read the ones added with
+    // them (and the formulas before them).
+    const computed = (p: AgentPropertyInput) => p.kind === 'formula' || p.kind === 'rollup'
+    const defs = added.map((p) => (computed(p) ? undefined : this.propertyDef(type.spaceId, p)))
+    const scope: ObjectType = { ...type, properties: [...type.properties, ...defs.filter((d) => d !== undefined)] }
+    added.forEach((p, i) => {
+      if (defs[i]) return
+      const def = this.formulaDef(scope, p)
+      defs[i] = def
+      scope.properties.push(def)
+    })
+    type.properties.push(...(defs as PropertyDef[]))
+  }
+
+  /** A formula or rollup property, its expression turned from names into ids and checked. */
+  private formulaDef(type: ObjectType, input: AgentPropertyInput): PropertyDef {
+    const name = input.name?.trim()
+    if (!name) throw new AgentError('a property needs a name')
+    const text = input.kind === 'rollup' ? this.rollupFormula(type, name, input) : input.formula?.trim()
+    if (!text) throw new AgentError(`the formula "${name}" needs an expression in "formula", with fields by name in braces: {Price} * {Quantity}`)
+    const types = [...this.store.listTypes(type.spaceId).filter((t) => t.id !== type.id && !t.deletedAt), type]
+    const expression = formulaFromNames(text, type, types)
+    const problem = checkFormula(expression, type, types)
+    if (problem) throw new AgentError(`the formula "${name}" (${text}) does not work: ${problem}. Fields of ${type.name}: ${type.properties.filter((p) => p.kind !== 'rich-text').map((p) => p.name).join(', ') || 'none'}; a relation's with {Relation.Field}`)
+    return { id: randomUUID(), name, ...(input.description?.trim() ? { description: input.description.trim() } : {}), kind: 'formula', expression }
+  }
+
+  /** A rollup as a formula with names: `sum({Tasks.Hours})`, or the share of related objects with a checkbox ticked. */
+  private rollupFormula(type: ObjectType, name: string, input: AgentPropertyInput): string {
+    const relations = type.properties.filter((p) => p.kind === 'relation')
+    const relation = relations.find((p) => fold(p.name) === fold(input.relation ?? ''))
+    if (!relation) throw new AgentError(`the rollup "${name}" needs "relation", one of ${type.name}'s relations (${relations.map((p) => p.name).join(', ') || 'it has none'})`)
+    const fn = input.fn ?? 'count'
+    if (!ROLLUP_FUNCTIONS.includes(fn)) throw new AgentError(`rollup functions: ${ROLLUP_FUNCTIONS.join(', ')}`)
+    if (!input.property?.trim()) {
+      if (fn === 'count') return `count({${relation.name}})`
+      throw new AgentError(`the rollup "${name}" needs "property", a field of the objects ${relation.name} points to`)
     }
+    const field = `{${relation.name}.${input.property.trim()}}`
+    if (fn !== 'percent_checked') return `${fn}(${field})`
+    const targets = relation.targetTypeIds.map((id) => (id === type.id ? type : this.store.getType(id)))
+    const target = targets.flatMap((t) => t?.properties ?? []).find((p) => fold(p.name) === fold(input.property!))
+    if (target && target.kind !== 'checkbox') throw new AgentError(`percent_checked needs a checkbox; "${target.name}" is ${target.kind}`)
+    return `if(count(${field}) > 0, round(sum(${field}) / count(${field}) * 100))`
   }
 
   /** What every object of a type must have besides its required properties (marked on them), if anything. */
@@ -1516,6 +1577,44 @@ export class AgentTools {
       context,
       ...(related ? { related } : {}),
     }
+  }
+
+  /**
+   * A space's settings for agents (Settings › Agents) as far as agents may know them: the user's
+   * instructions, whether the space is read-only for agents, and the agent context. Which tags hide
+   * objects is left out, like the tags themselves. Only owners change these, in the app.
+   */
+  agentSettings(spaceQuery?: string) {
+    const space = this.space(spaceQuery)
+    const settings = this.store.getSpace(space.id)?.agents
+    const context = (settings?.context ?? []).flatMap((id) => {
+      const object = this.store.getObject(id)
+      return object && !object.deletedAt && object.spaceId === space.id && this.visible(object) ? [{ id, title: object.title }] : []
+    })
+    return {
+      space: space.name,
+      instructions: settings?.instructions ?? '',
+      readOnly: !!settings?.readOnly,
+      context,
+      owner: this.options.accounts.isOwner(this.options.user.id, space.id),
+      changedIn: "Settings › Agents, by the space's owners; suggest_agent_instructions proposes instructions to them",
+    }
+  }
+
+  /**
+   * Propose instructions for agents in a space. They are not applied: they go to the inbox as a
+   * captured item for the user to copy into Settings › Agents, since instructions are what every
+   * later agent is told to follow, and only the space's owners set them.
+   */
+  async suggestInstructions(input: { instructions: string; reason?: string; space?: string }) {
+    const space = this.space(input.space, true)
+    const text = input.instructions?.trim()
+    if (!text) throw new AgentError('instructions are required')
+    if (text.length > MAX_AGENT_INSTRUCTIONS) throw new AgentError(`instructions are at most ${MAX_AGENT_INSTRUCTIONS} characters`)
+    const reason = input.reason?.trim()
+    const note = [`Suggested instructions for agents in ${space.name}, to copy into Settings › Agents if you agree (nothing was changed):`, ...(reason ? [`Why: ${reason}`] : []), text].join('\n\n')
+    const result = await this.captures.note({ text: note, spaceId: space.id, channel: 'agent', saveLinks: false })
+    return { applied: false, dailyNoteId: result.dailyNote!.id, url: this.url(result.dailyNote!.id) }
   }
 
   /** Move an object to the trash, where the user can restore it for TRASH_DAYS; never a deletion for good. */

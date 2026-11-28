@@ -90,7 +90,7 @@ describe('MCP endpoint', () => {
   it('offers the tools, limited to the token user’s spaces', async () => {
     const { client, call } = await setup()
     const { tools } = await client.listTools()
-    expect(tools.map((t) => t.name).sort()).toEqual(['add_comment', 'capture', 'create_object', 'create_type', 'delete_food_entry', 'edit_board', 'get_board', 'get_daily_note', 'get_object', 'list_habits', 'list_inbox', 'list_spaces', 'list_templates', 'list_types', 'log_food', 'log_habit', 'nutrition_day', 'query', 'recall', 'restore_object', 'save_food', 'search', 'set_agent_context', 'set_pinned', 'trash_object', 'update_object', 'update_type', 'write_daily_note'])
+    expect(tools.map((t) => t.name).sort()).toEqual(['add_comment', 'capture', 'create_object', 'create_type', 'delete_food_entry', 'edit_board', 'get_agent_settings', 'get_board', 'get_daily_note', 'get_object', 'list_habits', 'list_inbox', 'list_spaces', 'list_templates', 'list_types', 'log_food', 'log_habit', 'nutrition_day', 'query', 'recall', 'restore_object', 'save_food', 'search', 'set_agent_context', 'set_pinned', 'suggest_agent_instructions', 'trash_object', 'update_object', 'update_type', 'write_daily_note'])
     expect(await call('list_spaces')).toEqual([{ id: 's', name: 'Notes', default: true }])
     const types = await call('list_types')
     expect(types.find((t: { name: string }) => t.name === 'Book').properties.find((p: { name: string }) => p.name === 'Genre')).toEqual({ id: 'genre', name: 'Genre', kind: 'select', multiple: false, options: ['Sci-fi'] })
@@ -468,6 +468,100 @@ describe('MCP endpoint', () => {
     expect(changed).toMatchObject({ description: 'How-tos.', rules: { cover: true } })
     expect(changed.properties.map((p: { name: string }) => p.name)).toContain('Level')
     await expect(call('update_type', { type: 'Craft', properties: [{ name: 'level', kind: 'text' }] })).rejects.toThrow('already has a property')
+  })
+
+  it('adds formulas and rollups by property names, and refuses ones that do not read', async () => {
+    const { store, call } = await setup()
+    await call('create_type', { name: 'Chore', properties: [{ name: 'Hours', kind: 'number' }, { name: 'Done', kind: 'checkbox' }] })
+    const made = await call('create_type', {
+      name: 'Project',
+      properties: [
+        { name: 'Budget', kind: 'number' },
+        // A rollup can use a relation added after it in the same call; a formula, the formulas before it.
+        { name: 'Spent', kind: 'rollup', relation: 'Chores', property: 'Hours', fn: 'sum' },
+        { name: 'Chores', kind: 'relation', to: ['Chore'], multiple: true },
+        { name: 'Left', kind: 'formula', formula: '{Budget} - {Spent}' },
+        { name: 'How many', kind: 'rollup', relation: 'chores' },
+        { name: 'Progress', kind: 'rollup', relation: 'Chores', property: 'Done', fn: 'percent_checked' },
+      ],
+    })
+    expect(made.properties.filter((p: { kind: string }) => p.kind === 'formula').map((p: { name: string; formula: string }) => `${p.name}: ${p.formula}`)).toEqual([
+      'Spent: sum({Chores.Hours})',
+      'Left: {Budget} - {Spent}',
+      'How many: count({Chores})',
+      'Progress: if(count({Chores.Done}) > 0, round(sum({Chores.Done}) / count({Chores.Done}) * 100))',
+    ])
+    // Stored with ids, so renaming a property keeps it working.
+    const project = store.listTypes('s').find((t) => t.name === 'Project')!
+    expect(project.properties.find((p) => p.name === 'Spent')).toMatchObject({ kind: 'formula', expression: `sum({${project.properties.find((p) => p.name === 'Chores')!.id}.${store.listTypes('s').find((t) => t.name === 'Chore')!.properties.find((p) => p.name === 'Hours')!.id}})` })
+
+    const empty = await call('create_object', { type: 'Project', title: 'Empty', properties: { Budget: 10 } })
+    expect((await call('get_object', { id: empty.id })).properties).toMatchObject({ Budget: 10, Left: 10, Spent: 0, 'How many': 0 })
+    expect((await call('get_object', { id: empty.id })).properties.Progress).toBeUndefined()
+    await call('create_object', { type: 'Chore', title: 'Paint', properties: { Hours: 3, Done: true } })
+    await call('create_object', { type: 'Chore', title: 'Sand', properties: { Hours: 1.5 } })
+    await call('create_object', { type: 'Chore', title: 'Clean', properties: { Hours: 0.5 } })
+    const house = await call('create_object', { type: 'Project', title: 'House', properties: { Budget: 8, Chores: ['Paint', 'Sand', 'Clean'] } })
+    expect((await call('get_object', { id: house.id })).properties).toMatchObject({ Left: 3, Spent: 5, 'How many': 3, Progress: 33 })
+    const big = await call('query', { types: ['Project'], where: [{ field: 'Spent', operator: 'gt', value: 1 }] })
+    expect(big.objects.map((o: { title: string }) => o.title)).toEqual(['House'])
+
+    await call('update_type', { type: 'Project', properties: [{ name: 'Average', kind: 'rollup', relation: 'Chores', property: 'Hours', fn: 'avg' }, { name: 'Label', kind: 'formula', formula: 'upper({Title})' }] })
+    expect((await call('get_object', { id: house.id })).properties).toMatchObject({ Average: 5 / 3, Label: 'HOUSE' })
+
+    // Bad syntax, unknown fields and functions, wrong rollups: refused, the type unchanged.
+    const before = store.getType(project.id)
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'formula', formula: '{Budget} *' }] })).rejects.toThrow('the formula "X" ({Budget} *) does not work')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'formula', formula: '{Nope} + 1' }] })).rejects.toThrow('There is no field “Nope”')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'formula', formula: 'frobnicate({Budget})' }] })).rejects.toThrow('Unknown function')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'formula', formula: '{X} + 1' }] })).rejects.toThrow('There is no field “X”')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'formula' }] })).rejects.toThrow('needs an expression')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'rollup', relation: 'Budget', property: 'Hours' }] })).rejects.toThrow('one of Project\'s relations (Chores)')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'rollup', relation: 'Chores', property: 'Nope', fn: 'sum' }] })).rejects.toThrow('There is no field “Chores.Nope”')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'rollup', relation: 'Chores', property: 'Hours', fn: 'percent_checked' }] })).rejects.toThrow('percent_checked needs a checkbox')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'X', kind: 'rollup', relation: 'Chores', fn: 'sum' }] })).rejects.toThrow('needs "property"')
+    await expect(call('update_type', { type: 'Project', properties: [{ name: 'Spent', kind: 'formula', formula: '1' }] })).rejects.toThrow('already has a property')
+    await expect(call('create_type', { name: 'Twice', properties: [{ name: 'A', kind: 'number' }, { name: 'a', kind: 'formula', formula: '1' }] })).rejects.toThrow('already has a property')
+    expect(store.getType(project.id)).toEqual(before)
+    // Setting a formula's value stays refused.
+    await expect(call('update_object', { id: house.id, properties: { Spent: 1 } })).rejects.toThrow('could not set Spent')
+  })
+
+  it('reads the agent settings and suggests instructions without applying them', async () => {
+    const { store, call, app } = await setup()
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    const about = await call('create_object', { type: 'Page', title: 'About me' })
+    const secret = await call('create_object', { type: 'Page', title: 'Diary', tags: ['private'] })
+    const privateTag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'private')!
+    const settings = (body: unknown) => owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    expect((await settings({ instructions: 'Read About me first.', hiddenTagIds: [privateTag.id], context: [about.id, secret.id] })).status).toBe(200)
+    expect(await call('get_agent_settings')).toEqual({
+      space: 'Notes',
+      instructions: 'Read About me first.',
+      readOnly: false,
+      context: [{ id: about.id, title: 'About me' }],
+      owner: true,
+      changedIn: expect.stringContaining('Settings › Agents'),
+    })
+
+    const suggested = await call('suggest_agent_instructions', { instructions: 'Read About me first.\nSave quotes as Echo.', reason: 'Quotes ended up as pages.' })
+    expect(suggested).toMatchObject({ applied: false, dailyNoteId: expect.any(String) })
+    expect(store.getSpace('s')!.agents).toMatchObject({ instructions: 'Read About me first.', hiddenTagIds: [privateTag.id] })
+    const [item] = await call('list_inbox')
+    expect(item).toMatchObject({ channel: 'agent' })
+    expect(item.text).toContain('Suggested instructions for agents in Notes')
+    expect(item.text).toContain('Save quotes as Echo.')
+    expect(item.text).toContain('Why: Quotes ended up as pages.')
+    await expect(call('suggest_agent_instructions', { instructions: '  ' })).rejects.toThrow('instructions are required')
+    await expect(call('suggest_agent_instructions', { instructions: 'x'.repeat(8001) })).rejects.toThrow('at most')
+
+    // A read-only space: the settings read, suggestions and formulas are refused.
+    await settings({ instructions: 'Read About me first.', readOnly: true })
+    expect(await call('get_agent_settings')).toMatchObject({ readOnly: true, instructions: 'Read About me first.' })
+    await expect(call('suggest_agent_instructions', { instructions: 'More.' })).rejects.toThrow('read-only for agents')
+    await expect(call('create_type', { name: 'Sum', properties: [{ name: 'One', kind: 'formula', formula: '1' }] })).rejects.toThrow('read-only for agents')
+    await expect(call('update_type', { type: 'Book', properties: [{ name: 'Twice', kind: 'formula', formula: '{Rating} * 2' }] })).rejects.toThrow('read-only for agents')
+    expect(store.getType('book')!.properties.map((p) => p.name)).not.toContain('Twice')
   })
 
   it('enforces type rules on agent writes, with what is missing', async () => {

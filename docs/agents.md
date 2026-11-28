@@ -43,8 +43,10 @@ Code and Codex).
 | `list_spaces` | The user's spaces; the default (capture) space is marked, and those read-only for agents; each with its instructions for agents |
 | `add_comment` | A comment on an object, as the user (@username mentions a member) |
 | `list_types` | A space's types with the user's description of each, its rules, its properties, select options and object counts |
-| `create_type` | A new type in a space: `name`, `plural`, `description` (how its objects are written, which agents follow), `icon`, `color`, `rules` (`cover`, `tags`) and `properties` to add, each described in words: `name`, `kind` (`text`, `rich-text`, `number`, `checkbox`, `url`, `date`, `select` with `options`, `person`, `relation` with `to`, type names), `required`, `multiple`, `withTime`. A name the space already has is refused |
+| `create_type` | A new type in a space: `name`, `plural`, `description` (how its objects are written, which agents follow), `icon`, `color`, `rules` (`cover`, `tags`) and `properties` to add, each described in words: `name`, `kind` (`text`, `rich-text`, `number`, `checkbox`, `url`, `date`, `select` with `options`, `person`, `relation` with `to`, type names, `formula`, `rollup`; see [Formulas and rollups](#formulas-and-rollups)), `required`, `multiple`, `withTime`. A name the space already has is refused |
 | `update_type` | Change a type (`type` by name or id): name, plural, description, icon, color, rules, and properties to add. Properties are never removed or changed by agents: that is the user's, in the type's settings |
+| `get_agent_settings` | A space's settings for agents: the instructions, whether it is read-only for agents, the agent context objects, and whether the user owns it (which tags are hidden is not said) |
+| `suggest_agent_instructions` | Propose instructions for agents in a space (`instructions`, the whole text; `reason`): they go to the inbox for the user to copy into Settings › Agents, and are never applied by the agent |
 | `search` | Full-text search over titles and text |
 | `get_object` | An object: type (and `typeDescription`), properties in words, tags (nested ones as paths), text fields as Markdown, backlinks (`id`, `title`, `kind`), `coverUrl`, `icon`, `color`, `pinned`, `agentContext`, who wrote it and through which agent, and what its type's rules say it lacks (`missing`) |
 | `get_daily_note` | A day's note (today by default, in the user's time zone), or `id: null` when it does not exist |
@@ -107,6 +109,11 @@ Settings › Agents (owners of the space change it) holds, per space:
   agents: not in `search`, `query`, backlinks, the inbox, boards or `recall`, and `get_object` says
   there is no such object.
 
+Agents read these with `get_agent_settings` and never change them: only the instructions can be
+proposed, with `suggest_agent_instructions`, which captures the text in the inbox (channel
+"agent") for an owner to copy in. Instructions are what every later agent is told to follow, so an
+agent writing them would be a way for one session (or a page it read) to steer all the others.
+
 A type's **description** (its settings) is the user's own note on how its objects are written;
 agents get it in `list_types` and as `typeDescription` in `get_object`. Any property, built-in
 or custom, can be **required** (its settings in the type; `required: true` in `list_types`), and
@@ -123,6 +130,21 @@ Capture tokens).
 
 Writes go through the store like the app's own saves: the change feed tells open pages, and the
 rich text is written to the object's Yjs document, so devices merge it with their own edits.
+
+### Formulas and rollups
+
+`create_type` and `update_type` add computed properties ([data-model.md](data-model.md#formulas)),
+checked before anything is saved: bad syntax, an unknown field or function is refused with what is
+wrong and the type's fields. They are made after the other properties of the same call, so they can
+read those (and the formulas listed before them).
+
+- `{"name":"Total","kind":"formula","formula":"{Price} * {Quantity}"}`: the expression with fields by
+  name in braces, as in Type settings; a relation's field is `{Tasks.Hours}`.
+- `{"name":"Hours","kind":"rollup","relation":"Tasks","property":"Hours","fn":"sum"}`: a shortcut
+  saved as a formula. `fn` is `count` (the default; without `property` it counts the related
+  objects), `sum`, `avg`, `min`, `max` (`sum({Tasks.Hours})`…), or `percent_checked`, the share of
+  related objects with a checkbox ticked, 0 to 100, empty without any. There is no share of tasks
+  done by status: formulas cannot count the items of a list that equal a value.
 
 ### Covers and pins
 
