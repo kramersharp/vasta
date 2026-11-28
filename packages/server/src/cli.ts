@@ -10,7 +10,7 @@
 //   space list
 //   space create <name> --owner <username>
 //   space rename <space> <new name>
-//   space share <space>|--all <username> [--role editor|owner]
+//   space share <space>|--all <username> [--role editor|owner|viewer]
 //   space unshare <space> <username>
 //   space restore <space>  bring back a space deleted from the app (within 30 days)
 //   space export <space> [file.zip] [--no-media]   everything of a space as a ZIP (docs/export.md)
@@ -32,7 +32,7 @@ import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { isValidTimeZone, type Space, type SpaceRole, type TokenScope, type User } from '@vasta/core'
+import { SPACE_ROLES, isValidTimeZone, type Space, type SpaceRole, type TokenScope, type User } from '@vasta/core'
 import { S3MediaStore } from '@vasta/core/media-s3'
 import { NodeStore } from '@vasta/core/node'
 import { AccountError, AccountService } from './accounts.ts'
@@ -72,7 +72,7 @@ pnpm vasta user remove <username>
 pnpm vasta space list
 pnpm vasta space create <name> --owner <username>
 pnpm vasta space rename <space> <new name>
-pnpm vasta space share <space>|--all <username> [--role editor|owner]
+pnpm vasta space share <space>|--all <username> [--role editor|owner|viewer]
 pnpm vasta space unshare <space> <username>
 pnpm vasta space restore <space>
 pnpm vasta space export <space> [file.zip] [--no-media]
@@ -267,11 +267,11 @@ async function run() {
   }
   if (group === 'space' && command === 'share') {
     const role = values.role as SpaceRole
-    if (role !== 'editor' && role !== 'owner') throw new UsageError('--role is editor or owner')
+    if (!SPACE_ROLES.includes(role)) throw new UsageError('--role is editor, owner or viewer')
     const spaces = values.all ? store.listSpaces() : [findSpace(arg(2, 'space'))]
     const user = findUser(arg(values.all ? 2 : 3, 'username'))
     for (const space of spaces) accounts.share(space.id, user.id, role)
-    console.info(`${user.username} is now ${role === 'owner' ? 'an owner' : 'an editor'} of ${spaces.map((s) => s.name).join(', ')}`)
+    console.info(`${user.username} is now ${role === 'owner' ? 'an owner' : role === 'viewer' ? 'a viewer' : 'an editor'} of ${spaces.map((s) => s.name).join(', ')}`)
     return
   }
   if (group === 'space' && command === 'unshare') {

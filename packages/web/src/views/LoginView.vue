@@ -15,7 +15,7 @@ const error = ref('')
 const busy = ref(false)
 
 const inviteCode = new URLSearchParams(location.search).get('invite') ?? ''
-const invite = ref<{ invitedBy: string; spaceName?: string } | null>(null)
+const invite = ref<{ invitedBy: string; spaceName?: string; role?: string } | null>(null)
 onMounted(async () => {
   if (!inviteCode || session.noUsers) return
   try {
@@ -71,6 +71,7 @@ const field = 'mt-1 w-full rounded-lg border border-line bg-surface px-3 py-2 te
             ? t('auth.invitedToSpace', { by: invite.invitedBy || t('common.someone'), space: invite.spaceName })
             : t('auth.invited', { by: invite.invitedBy || t('common.someone') })
         }}
+        <template v-if="invite.role === 'viewer'">{{ ' ' + t('auth.joinsAsViewer') }}</template>
       </p>
       <template v-if="mode !== 'login'">
         <label :class="['block text-sm font-medium', mode === 'setup' && 'mt-3']" for="setup-name">{{ t('auth.yourName') }}</label>

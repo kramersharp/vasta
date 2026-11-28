@@ -1,9 +1,9 @@
 // App-wide state: the open space, its types, and a cache of object summaries shared by
 // mentions, embeds, relations and tags so a renamed object updates everywhere.
 import { computed, reactive, ref, watch, type Ref } from 'vue'
-import type { Id, ObjectRecord, ObjectSummary, ObjectType, Space, SystemTypeKey } from '@vasta/core'
+import type { Id, ObjectRecord, ObjectSummary, ObjectType, Space, SpaceRole, SystemTypeKey } from '@vasta/core'
 import { docToPlainText } from '@vasta/core'
-import { api } from './api.ts'
+import { api, serverApi } from './api.ts'
 import { t } from './i18n.ts'
 
 export const workspace = reactive({
@@ -14,9 +14,38 @@ export const workspace = reactive({
   counts: {} as Record<Id, number>,
   /** Entries in the space's trash (deleted types, and objects deleted on their own). */
   trash: 0,
+  /** The user's role in each space, from the server (the replica does not hold it). */
+  roles: readRoles(),
   ready: false,
   error: '' as string,
 })
+
+/**
+ * The open space is one the user only views: the app hides its editing and keeps comments. The
+ * server refuses a viewer's other writes whatever the app does (docs/accounts.md#roles).
+ */
+export const viewOnly = computed(() => !!workspace.space && workspace.roles[workspace.space.id] === 'viewer')
+
+const ROLES_KEY = 'vasta.roles'
+
+function readRoles(): Record<Id, SpaceRole> {
+  try {
+    return JSON.parse(localStorage.getItem(ROLES_KEY) ?? '{}') as Record<Id, SpaceRole>
+  } catch {
+    return {}
+  }
+}
+
+/** Ask the server for the user's roles (kept for offline use); an answer that fails keeps the last known. */
+async function loadRoles() {
+  try {
+    const spaces = await serverApi.spaces()
+    workspace.roles = Object.fromEntries(spaces.flatMap((s) => (s.role ? [[s.id, s.role]] : [])))
+    try {
+      localStorage.setItem(ROLES_KEY, JSON.stringify(workspace.roles))
+    } catch {}
+  } catch {}
+}
 
 export const typesById = computed(() => new Map(workspace.types.map((t) => [t.id, t])))
 
@@ -50,6 +79,7 @@ export async function loadWorkspace(spaceId?: Id) {
     workspace.trash = bundle.trash
     workspace.ready = true
     rememberSpace(id)
+    void loadRoles()
   } catch (error) {
     workspace.error = t('errors.cannotReachServer', { message: (error as Error).message })
   }
@@ -57,7 +87,10 @@ export async function loadWorkspace(spaceId?: Id) {
 
 /** Forget everything loaded for the previous user (after logging out). */
 export function resetWorkspace() {
-  Object.assign(workspace, { space: null, spaces: [], types: [], counts: {}, trash: 0, ready: false, error: '' })
+  Object.assign(workspace, { space: null, spaces: [], types: [], counts: {}, trash: 0, roles: {}, ready: false, error: '' })
+  try {
+    localStorage.removeItem(ROLES_KEY)
+  } catch {}
   summaries.clear()
   pending.clear()
 }
@@ -74,6 +107,7 @@ export async function refreshSpaces() {
   try {
     const spaces = await api.spaces()
     workspace.spaces = spaces
+    void loadRoles()
     const current = spaces.find((s) => s.id === workspace.space?.id)
     if (current) workspace.space = current
     else if (workspace.space) await loadWorkspace()

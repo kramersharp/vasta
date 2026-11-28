@@ -38,6 +38,13 @@ GitHub release page.
 - **`query` for agents groups and nests.** It takes `groupBy` (results in groups by a field's
   values, at most 100 groups and 500 objects) and and/or groups of conditions, like the app's
   filter editor.
+- **Viewer role for shared spaces.** Owners can add members, or invite people with a link, as
+  **viewers**: they read everything in the space and can comment, but cannot change, create or
+  delete anything. The server enforces it on every path (the app, offline devices syncing, API
+  and capture tokens, Telegram, agents over MCP), and the app shows **View only** and hides
+  editing. Change a member's role in Settings › Space, or `pnpm vasta space share … --role viewer`.
+  A viewer's device that made other changes offline goes back to the space as stored (open
+  editors included, and without what it created), and keeps the comments made with them. A comment written must have exactly a comment's fields.
 
 ### Fixed
 

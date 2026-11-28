@@ -97,6 +97,10 @@ export interface SyncStatus {
 export type WorkerEvent =
   | { event: 'changes'; changes: ReplicaChange[] }
   | { event: 'text'; objectId: Id; update: Uint8Array }
+  /** An open document was replaced (a refused change): editors start again from `state`. */
+  | { event: 'textReset'; objectId: Id; state: Uint8Array }
+  /** An open document's object left the replica (made here, refused): its editors close. */
+  | { event: 'textGone'; objectId: Id }
   | { event: 'status'; status: SyncStatus }
   /** The server refused these changes in the last sync. */
   | { event: 'refused'; changes: RefusedChange[] }

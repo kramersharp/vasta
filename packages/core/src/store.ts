@@ -5,7 +5,7 @@ import { Y, loadYDoc, markDeletions, newBlockId, normalizeDoc, writeContent, typ
 import { contentOfText } from './board.ts'
 import { ACTIVITY_MERGE_MS, DEFAULT_ACTIVITY_RETENTION_DAYS, activityChanges, type ActivityEntry } from './activity.ts'
 import { blockIds, nodeAt, setBlockId } from './blocks.ts'
-import { WriteRefused, commentAuthorshipProblem } from './comments.ts'
+import { COMMENT_PREFIX, VIEW_ONLY_REFUSAL, WriteRefused, commentAuthorshipProblem } from './comments.ts'
 import { CAPACITIES_TASK_STATUS, SOURCE_PROPERTY_ID, builtinTypeId } from './builtin-types.ts'
 import { docToPlainText, objectLinks, withoutQuoteHighlight } from './doc.ts'
 import type {
@@ -155,6 +155,26 @@ function rowToCalendarSource(row: Row): CalendarSource {
     ...(row.data_hash ? { dataVersion: row.data_hash as string } : {}),
     createdAt: row.created_at as string,
   }
+}
+
+/**
+ * Whether an object write changes its comments and nothing else: the only write a viewer may make.
+ * A value under a comment key that is not a comment counts as any other field, and an entry
+ * written empty (null) differs from one that is not there.
+ */
+function onlyCommentsChanged(before: ObjectRecord, after: ObjectRecord): boolean {
+  const isComment = (key: string, value: unknown) => key.startsWith(`props.${COMMENT_PREFIX}`) && (value as { kind?: unknown } | null)?.kind === 'comment'
+  const split = (object: ObjectRecord) => {
+    const entries = Object.entries(recordFields('objects', object))
+    return { comments: Object.fromEntries(entries.filter(([key, value]) => isComment(key, value))), others: Object.fromEntries(entries.filter(([key, value]) => !isComment(key, value))) }
+  }
+  const old = split(before)
+  const next = split(after)
+  return (
+    canonicalJson(old.comments) !== canonicalJson(next.comments) &&
+    canonicalJson(old.others) === canonicalJson(next.others) &&
+    canonicalJson(before.content) === canonicalJson(after.content)
+  )
 }
 
 const SUMMARY_COLUMNS = `o.id, o.space_id, o.type_id, o.title, o.description, o.icon, o.cover_url, o.color, o.parent_id, o.aliases, o.tag_ids,
@@ -523,6 +543,7 @@ export class Store {
 
   /** Insert or update a space. Whether it is in the trash is set by setSpaceDeleted only. `clock`: see putObject. */
   putSpace(space: Space, clock?: FieldClock) {
+    this.assertCanEdit(space.id)
     this.transaction(() => {
       const before = this.syncRow('spaces', space.id)
       const { deletedAt: _deletedAt, ...rest } = space as SyncRecords['spaces']
@@ -541,6 +562,9 @@ export class Store {
 
   /** `clock`: see putObject. */
   putType(type: ObjectType, clock?: FieldClock) {
+    this.assertCanEdit(type.spaceId)
+    const stored = this.typeSpaceId(type.id)
+    if (stored) this.assertCanEdit(stored)
     this.transaction(() => {
       const stamp = this.syncStamp('types', type.spaceId, this.syncRow('types', type.id), type, clock)
       this.db
@@ -561,6 +585,7 @@ export class Store {
   deleteType(id: Id, at: string): boolean {
     const type = this.getType(id)
     if (!type || type.system || type.deletedAt) return false
+    this.assertCanEdit(type.spaceId)
     this.transaction(() => {
       for (const object of this.listObjects(id)) this.deleteObject(object.id, at)
       // Its templates too, so restoring the type brings them back with its objects.
@@ -587,6 +612,7 @@ export class Store {
       const before = this.syncRow('objects', object.id)
       const { content, ydoc } = this.textAfter(object.id, object.content, before?.record.content, text)
       object = this.withAuthors({ ...object, content }, before?.record, !!ydoc)
+      this.checkObjectAccess(before?.record, object, !!text)
       this.checkAuthorship(before?.record, object)
       const stamp = this.syncStamp('objects', object.spaceId, before, object, clock)
       this.writeObjectRow(object, stamp)
@@ -632,6 +658,42 @@ export class Store {
       if (!before) return { ...rest, createdBy: actor, updatedBy, ...(via ? { createdVia: via, updatedVia: via } : {}) }
     }
     return { ...rest, ...(createdBy ? { createdBy } : {}), ...(updatedBy ? { updatedBy } : {}), ...(createdVia ? { createdVia } : {}), ...(updatedVia ? { updatedVia } : {}) }
+  }
+
+  /**
+   * What the actor may write in a space: `edit` everything, `comment` only their comments on
+   * objects that exist (viewers), `none` nothing. The server's store answers from the actor's
+   * role (NodeStore); a store without roles (a replica, whose writes the server checks again)
+   * lets everything through. Writes nobody made (server jobs, pulled rows) are not asked about.
+   */
+  protected writeAccess(_spaceId: Id, _actor: Id): 'edit' | 'comment' | 'none' {
+    return 'edit'
+  }
+
+  /**
+   * Refuse the actor's write to a space they may not edit, before anything of it is written: every
+   * method that changes a space's rows calls it first (or checkObjectAccess), so a refused write
+   * inside a larger transaction (a sync push) leaves nothing behind.
+   */
+  protected assertCanEdit(spaceId: Id | undefined) {
+    const actor = this.actor?.()
+    if (!actor || spaceId === undefined) return
+    if (this.writeAccess(spaceId, actor) !== 'edit') throw new WriteRefused(VIEW_ONLY_REFUSAL)
+  }
+
+  /**
+   * An object write by a viewer is taken only when it changes nothing but comments (their own:
+   * checkAuthorship) on an object that already exists: no other field, no rich text.
+   */
+  private checkObjectAccess(before: ObjectRecord | undefined, after: ObjectRecord, textGiven: boolean) {
+    const actor = this.actor?.()
+    if (!actor) return
+    for (const spaceId of new Set([after.spaceId, ...(before ? [before.spaceId] : [])])) {
+      const access = this.writeAccess(spaceId, actor)
+      if (access === 'edit') continue
+      if (access === 'comment' && before && !textGiven && onlyCommentsChanged(before, after)) continue
+      throw new WriteRefused(VIEW_ONLY_REFUSAL)
+    }
   }
 
   /**
@@ -711,6 +773,7 @@ export class Store {
   }
 
   setActivityRetention(spaceId: Id, days: number) {
+    this.assertCanEdit(spaceId)
     this.setMeta(`activity.retention.${spaceId}`, String(Math.max(0, Math.floor(days))))
   }
 
@@ -831,6 +894,7 @@ export class Store {
   }
 
   putImportSource(objectId: Id, source: string, sourceId: string, raw: unknown) {
+    this.assertCanEdit(this.objectSpaceId(objectId))
     this.db
       .prepare('INSERT OR REPLACE INTO import_sources (object_id, source, source_id, raw) VALUES (?, ?, ?, ?)')
       .run(objectId, source, sourceId, JSON.stringify(raw))
@@ -899,6 +963,7 @@ export class Store {
 
   /** Move a space to the trash (`at`), or back out of it (null). */
   setSpaceDeleted(id: Id, at: string | null) {
+    this.assertCanEdit(id)
     this.transaction(() => {
       const before = this.syncRow('spaces', id)
       if (!before) return
@@ -913,6 +978,7 @@ export class Store {
    * types, subscribed calendars and memberships. Media files stay; they are shared by hash.
    */
   purgeSpace(id: Id) {
+    this.assertCanEdit(id)
     this.transaction(() => {
       const objects = 'SELECT id FROM objects WHERE space_id = ?'
       this.db.prepare(`DELETE FROM links WHERE from_id IN (${objects}) OR to_id IN (${objects})`).run(id, id)
@@ -1143,6 +1209,7 @@ export class Store {
   deleteObject(id: Id, at: string) {
     const object = this.getObject(id)
     if (!object) return
+    this.assertCanEdit(object.spaceId)
     this.transaction(() => {
       this.putObject({ ...object, deletedAt: at, updatedAt: at })
       // A quote's highlight in the text it was made from goes with it (createQuote, operations.ts).
@@ -1210,6 +1277,7 @@ export class Store {
   restoreObject(id: Id, at: string): { object: ObjectRecord; type?: ObjectType } | undefined {
     const object = this.getObject(id)
     if (!object?.deletedAt) return undefined
+    this.assertCanEdit(object.spaceId)
     return this.transaction(() => {
       const type = this.getType(object.typeId)
       let restoredType: ObjectType | undefined
@@ -1229,6 +1297,7 @@ export class Store {
   restoreType(id: Id, at: string): { type: ObjectType; objects: ObjectRecord[] } | undefined {
     const type = this.getType(id)
     if (!type?.deletedAt) return undefined
+    this.assertCanEdit(type.spaceId)
     return this.transaction(() => {
       const ids = (this.db.prepare('SELECT id FROM objects WHERE type_id = ? AND deleted_at = ?').all(id, type.deletedAt!) as Row[]).map((r) => r.id as string)
       const { deletedAt: _deletedAt, ...rest } = type
@@ -1241,6 +1310,7 @@ export class Store {
 
   /** Delete an object for good. Media files stay; they are shared by hash. */
   purgeObject(id: Id) {
+    this.assertCanEdit(this.objectSpaceId(id))
     this.transaction(() => {
       const spaceId = this.objectSpaceId(id)
       if (spaceId) this.tombstone('objects', id, spaceId)
@@ -1256,6 +1326,7 @@ export class Store {
 
   /** Delete a type for good, with every object of it. */
   purgeType(id: Id) {
+    this.assertCanEdit(this.typeSpaceId(id))
     this.transaction(() => {
       for (const row of this.db.prepare('SELECT id FROM objects WHERE type_id = ?').all(id) as Row[]) this.purgeObject(row.id as string)
       const type = this.getType(id)
@@ -1271,6 +1342,9 @@ export class Store {
   purgeTrash(options: { cutoff?: string; spaceId?: Id }): { types: number; objects: number } {
     const where = [options.cutoff ? 'deleted_at <= ?' : 'deleted_at IS NOT NULL', ...(options.spaceId ? ['space_id = ?'] : [])].join(' AND ')
     const params = [...(options.cutoff ? [options.cutoff] : []), ...(options.spaceId ? [options.spaceId] : [])]
+    // The purge of every space's old trash is the server's own job; a user empties one space's.
+    if (options.spaceId) this.assertCanEdit(options.spaceId)
+    else if (this.actor?.()) throw new WriteRefused('only the server purges every space’s trash')
     return this.transaction(() => {
       const types = this.db.prepare(`SELECT id FROM types WHERE ${where}`).all(...params) as Row[]
       let objects = 0
@@ -1305,6 +1379,9 @@ export class Store {
    * keeps it (it never syncs). `clock`: see putObject.
    */
   putCalendarSource(source: CalendarSource, password?: string | null, clock?: FieldClock) {
+    this.assertCanEdit(source.spaceId)
+    const stored = this.getCalendarSource(source.id)
+    if (stored) this.assertCanEdit(stored.spaceId)
     this.transaction(() => {
       const stamp = this.syncStamp('calendar_sources', source.spaceId, this.syncRow('calendar_sources', source.id), source, clock)
       this.db
@@ -1320,6 +1397,7 @@ export class Store {
   }
 
   deleteCalendarSource(id: Id) {
+    this.assertCanEdit(this.getCalendarSource(id)?.spaceId)
     this.transaction(() => {
       const source = this.getCalendarSource(id)
       if (!source) return
@@ -1348,6 +1426,7 @@ export class Store {
 
   /** Record a sync: new data (or null when unchanged), or an error that keeps the previous data. */
   recordCalendarSync(id: Id, result: { at: string; data?: string; etag?: string; eventCount?: number; error?: string }) {
+    this.assertCanEdit(this.getCalendarSource(id)?.spaceId)
     this.transaction(() => {
       const before = this.getCalendarSource(id)
       this.writeCalendarSync(id, result)
@@ -1369,6 +1448,12 @@ export class Store {
     } else {
       this.db.prepare('UPDATE calendar_sources SET synced_at = ?, error = NULL WHERE id = ?').run(result.at, id)
     }
+  }
+
+  /** The space of a type (also one in the trash). */
+  typeSpaceId(id: Id): Id | undefined {
+    const row = this.db.prepare('SELECT space_id FROM types WHERE id = ?').get(id) as Row | undefined
+    return row?.space_id as Id | undefined
   }
 
   objectSpaceId(id: Id): Id | undefined {

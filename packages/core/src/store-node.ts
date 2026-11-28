@@ -1,7 +1,7 @@
 // The store on Node.js (server, CLI tools): the shared store on the built-in node:sqlite, the
 // server's one-time migrations, and accounts (users, members, sessions, tokens), which never sync.
 import { DatabaseSync } from 'node:sqlite'
-import type { ApiToken, Id, InboxPreferences, Invite, Person, Space, SpaceMember, SpaceRole, TokenScope, User } from './model.ts'
+import { canEditSpace, type ApiToken, type Id, type InboxPreferences, type Invite, type Person, type Space, type SpaceMember, type SpaceRole, type TokenScope, type User } from './model.ts'
 import { Store, rowToSpace, textHash, type Row } from './store.ts'
 
 export type { PulledRow, SqlDatabase, SyncRow, SyncTombstone } from './store.ts'
@@ -147,6 +147,19 @@ export class NodeStore extends Store {
       const user = this.getUser(m.userId)
       return user ? [{ id: user.id, username: user.username, name: user.name }] : []
     })
+  }
+
+  /**
+   * Deny by default: owners and editors write everything, viewers only their comments, anyone
+   * else nothing (also in a deleted space, so its owners can restore it). A space that does not
+   * exist yet is being made by its owner (AccountService.createSpace adds them right after).
+   */
+  protected override writeAccess(spaceId: Id, actor: Id): 'edit' | 'comment' | 'none' {
+    const row = this.db.prepare('SELECT role FROM space_members WHERE space_id = ? AND user_id = ?').get(spaceId, actor) as Row | undefined
+    const role = row?.role as SpaceRole | undefined
+    if (canEditSpace(role)) return 'edit'
+    if (role === 'viewer') return 'comment'
+    return this.db.prepare('SELECT 1 FROM spaces WHERE id = ?').get(spaceId) ? 'none' : 'edit'
   }
 
   memberRole(spaceId: Id, userId: Id): SpaceRole | undefined {

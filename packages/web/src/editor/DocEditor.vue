@@ -31,6 +31,8 @@ const props = defineProps<{
   template?: boolean
   placeholder?: string
   autofocus?: boolean
+  /** Shown, not edited (a space the user only views). */
+  readonly?: boolean
 }>()
 const emit = defineEmits<{ change: [doc: Doc] }>()
 const router = useRouter()
@@ -52,6 +54,7 @@ const editor = useEditor({
     props.template
   ),
   autofocus: props.autofocus ? 'end' : false,
+  editable: !props.readonly,
   editorProps: {
     attributes: { class: 'vasta-doc' },
     // Links to the app's own pages open here, not in a new tab or window (⌘/Ctrl-click still does).
@@ -88,6 +91,11 @@ watch(bubbleMenu, () => {
 }, { flush: 'post' })
 
 let lastEmitted: Doc | undefined
+
+watch(
+  () => props.readonly,
+  (readonly) => editor.value?.setEditable(!readonly)
+)
 
 watch(
   () => props.doc,

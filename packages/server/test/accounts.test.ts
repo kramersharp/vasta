@@ -154,7 +154,7 @@ describe('accounts', () => {
 
     // Whoever has the link sees what it is, without logging in.
     const ana = browser(app)
-    expect(await (await ana.request(`/api/auth/invite?code=${code}`)).json()).toEqual({ expiresAt: invite.expiresAt, invitedBy: 'arie', spaceName: 'Imported' })
+    expect(await (await ana.request(`/api/auth/invite?code=${code}`)).json()).toEqual({ expiresAt: invite.expiresAt, invitedBy: 'arie', spaceName: 'Imported', role: 'editor' })
     expect((await ana.request('/api/auth/invite?code=nope')).status).toBe(404)
     const join = (body: Record<string, string>, as = ana) => as.request('/api/auth/join', { method: 'POST', body: JSON.stringify(body) })
     expect(await (await join({ code, username: 'arie', password: PASSWORD })).json()).toEqual({ error: 'the username arie is taken' })

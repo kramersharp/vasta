@@ -2,7 +2,7 @@
 // with a local replica, as the web app's worker keeps one.
 import { randomUUID } from 'node:crypto'
 import sqliteWasm from '@sqlite.org/sqlite-wasm'
-import { BODY_PROPERTY_ID, type Doc, type Id, type TokenScope, type User } from '@vasta/core'
+import { BODY_PROPERTY_ID, type Doc, type Id, type SpaceRole, type TokenScope, type User } from '@vasta/core'
 import { ClientStore } from '@vasta/core/client'
 import type { NodeStore } from '@vasta/core/node'
 import { wasmDatabase } from '@vasta/core/sql-wasm'
@@ -16,13 +16,13 @@ export type Request = (input: string, init?: RequestInit) => Response | Promise<
 /** A hash no password matches; tests that log in use AccountService.createUser instead. */
 const NO_PASSWORD = 'scrypt$1024$8$1$AA==$AA=='
 
-/** Add a user who is a member of `spaces` (default: all) and return a request function acting as them. */
-export function asUser(app: Requester, store: NodeStore, options: { username?: string; spaces?: Id[]; scope?: TokenScope } = {}) {
+/** Add a user who is a member of `spaces` (default: all; as `role`, default owner) and return a request function acting as them. */
+export function asUser(app: Requester, store: NodeStore, options: { username?: string; spaces?: Id[]; scope?: TokenScope; role?: SpaceRole } = {}) {
   const at = new Date().toISOString()
   const username = options.username ?? `user-${store.listUsers().length + 1}`
   const user: User = { id: randomUUID(), username, name: username, createdAt: at }
   store.putUser(user, NO_PASSWORD)
-  for (const spaceId of options.spaces ?? store.listSpaces().map((s) => s.id)) store.putMember({ spaceId, userId: user.id, role: 'owner', createdAt: at })
+  for (const spaceId of options.spaces ?? store.listSpaces().map((s) => s.id)) store.putMember({ spaceId, userId: user.id, role: options.role ?? 'owner', createdAt: at })
   const { secret } = new AccountService({ store }).createToken(user.id, 'test', options.scope ?? 'api')
   const request = (input: string, init: RequestInit = {}) =>
     app.request(input, { ...init, headers: { ...(init.headers as Record<string, string> | undefined), authorization: `Bearer ${secret}` } })
@@ -79,20 +79,42 @@ export class Device {
    * open document, as the web app's text sessions are.
    */
   edit(id: string) {
-    const doc = new Y.Doc()
-    Y.applyUpdate(doc, this.store.openText(id), 'replica')
+    const start = (state: Uint8Array) => {
+      const next = new Y.Doc()
+      Y.applyUpdate(next, state, 'replica')
+      next.on('update', (update: Uint8Array, origin: unknown) => {
+        if (origin !== 'replica') this.store.applyLocalText(id, update, now(), 'editor')
+      })
+      return next
+    }
+    let doc = start(this.store.openText(id))
     const stop = this.store.onTextUpdate((objectId, update, origin) => {
       if (objectId === id && origin !== 'editor') Y.applyUpdate(doc, update, 'replica')
     })
-    doc.on('update', (update: Uint8Array, origin: unknown) => {
-      if (origin !== 'replica') this.store.applyLocalText(id, update, now(), 'editor')
+    // The replica dropped its document (a refused change): start again from its new one.
+    const stopReset = this.store.onTextReset((objectId, state) => {
+      if (objectId !== id) return
+      doc.destroy()
+      doc = start(state)
+    })
+    // The object went from the replica (made here, refused): the page shows it missing.
+    let gone = false
+    const stopGone = this.store.onTextGone((objectId) => {
+      if (objectId === id) gone = true
     })
     return {
-      doc,
+      get doc() {
+        return doc
+      },
+      get gone() {
+        return gone
+      },
       type: (...lines: string[]) => writeContent(doc, { [BODY_PROPERTY_ID]: paragraphs(...lines) }, undefined, [BODY_PROPERTY_ID]),
       text: () => texts(readContent(doc)[BODY_PROPERTY_ID]),
       close: () => {
         stop()
+        stopReset()
+        stopGone()
         this.store.closeText(id)
       },
     }
