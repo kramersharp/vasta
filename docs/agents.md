@@ -47,11 +47,14 @@ Code and Codex).
 | `update_type` | Change a type (`type` by name or id): name, plural, description, icon, color, rules, and properties to add. Properties are never removed or changed by agents: that is the user's, in the type's settings |
 | `get_agent_settings` | A space's settings for agents: the instructions, whether it is read-only for agents, the agent context objects, and whether the user owns it (which tags are hidden is not said) |
 | `suggest_agent_instructions` | Propose instructions for agents in a space (`instructions`, the whole text; `reason`): they go to the inbox for the user to copy into Settings › Agents, and are never applied by the agent |
+| `list_views` | A type's saved views (`type`), or a Query object's view (`query`, by id or title): id, name, layout, filter as `match` and `where`, sort, `groupBy`, table `columns`, `cards`, `swimlanes`, `openIn`, with fields and values by name |
+| `create_view` | A new saved view on a type: `name`, `layout` (`list`, `grid`, `wall`, `gallery`, `table`, `kanban`), `where`/`match` (conditions as in `query`, groups nested two levels deep), one `sort` rule (`manual`: a board's own order), `groupBy`, `columns` (a table's, in order; the others are hidden), `wrap`, `cards` (`fields`, `cover`, `fit`, `preview`, `labels`, `size`, for the layout's cards), `swimlanes` (a board's rows), `openIn`. What the app's view menus do not offer is refused, saying why |
+| `update_view` | Change a type's view (`view` by id or name) or a Query object's view: the same settings, and `name`; what is left out stays, `null` (or `[]` for `where` and `sort`) clears one. Agents do not delete views: views have no trash and sidebar pins open them, so that is the user's, in the app. A condition the user saved on an object or tag hidden from agents reads `"(hidden)"` for that value in `list_views` (never its title or id); `update_view` keeps it only when it comes back unchanged, in the same group and place, with that group's and the outer groups' `match` as they are, and refuses any other change to it. Known limits, not yet checked: a date filter's `today±n` offset is not bounded, so a huge offset saves but the view then fails to open; with an explicit `space`, a Query object from another space is accepted and described with the wrong space's types |
 | `search` | Full-text search over titles and text |
 | `get_object` | An object: type (and `typeDescription`), properties in words, tags (nested ones as paths), text fields as Markdown, backlinks (`id`, `title`, `kind`), `coverUrl`, `icon`, `color`, `pinned`, `agentContext`, who wrote it and through which agent, and what its type's rules say it lacks (`missing`) |
 | `get_daily_note` | A day's note (today by default, in the user's time zone), or `id: null` when it does not exist |
 | `write_daily_note` | Append Markdown to a day’s note, creating it with that text if needed |
-| `query` | Objects of some types, filtered and sorted like a query in the app; `total` is how many match. `fields` (property names, and `tags`, `createdAt`, `createdBy`, `updatedBy`, `createdVia`, `updatedVia`, `coverUrl`, `icon`, `color`, `link`) adds those values to each object as `get_object` gives them (properties under `properties`, rich text under `text`, empty ones left out), so a list is read in one call; a property named like one of those (a custom Link, Color or Date) is asked for as `property:Link` (or by its id), the bare name being the built-in; an unknown name is refused with the valid ones. `limit` is at most 500: pass `nextOffset` back as `offset` for the next page. Objects the sort ranks equal come in id order, so pages neither repeat nor skip one while objects change, unless the change is to what the query sorts or filters by |
+| `query` | Objects of some types, filtered and sorted like a query in the app; `total` is how many match. A `where` item `{ match, where }` is a group of conditions (and/or, nested), and `groupBy` returns the objects in groups by a field's values (`groups`: `value`, `count`, `objects`; without a value last): `limit` objects per group, at most 100 groups and 500 objects in all, with `groupCount` and `truncated: true` when some were left out. `fields` (property names, and `tags`, `createdAt`, `createdBy`, `updatedBy`, `createdVia`, `updatedVia`, `coverUrl`, `icon`, `color`, `link`) adds those values to each object as `get_object` gives them (properties under `properties`, rich text under `text`, empty ones left out), so a list is read in one call; a property named like one of those (a custom Link, Color or Date) is asked for as `property:Link` (or by its id), the bare name being the built-in; an unknown name is refused with the valid ones. `limit` is at most 500: pass `nextOffset` back as `offset` for the next page (without `groupBy`, whose groups are capped instead). Objects the sort ranks equal come in id order, so pages neither repeat nor skip one while objects change, unless the change is to what the query sorts or filters by |
 | `list_inbox` | Items captured lately (Telegram, quick capture, agents…) |
 | `list_templates` | The space's templates (by type, the default marked) and snippets, with the questions they ask |
 | `create_object` | A new object of a type, with properties and Markdown text; it starts from the type's default template, or `template` by name (`"blank"`: none), its questions answered by `answers`; `tags`, `icon` and `color` too |
@@ -78,7 +81,12 @@ Without `space`, tools use the user's capture space; a space can be named by id 
 named by name, plural or built-in key (`page`, `task`…), properties by name, select values by
 label, related objects by title (missing options and objects are created, like the captures do),
 people (person properties such as a task's Assignee) by username or name, `me` for the user,
-dates as `YYYY-MM-DD`, an ISO date-time, or words the captures read ("friday 15h"). Formula
+dates as `YYYY-MM-DD`, an ISO date-time, or words the captures read ("friday 15h"). In filters
+(`query`, views), `me` and `today` (`today-7`, `today+3`) are the variables the app resolves for
+whoever looks, so a saved view says "assigned to me" or "the last week" for every member. Views
+also keep the app's other variables: `parent` (the page a view is embedded in, for relations, tags
+and collections), `parent.createdAt` (that page's date) and `current-sprint` (a relation to
+sprints). `host` filters weblinks by their website. Formula
 properties are computed: `get_object` shows their values, `query` filters and sorts by them, and
 setting one is refused. `get_object` also says who made the object and who changed it last
 (`createdBy`, `updatedBy`, "Name (username)"); `query` filters on them and on person properties
@@ -109,7 +117,9 @@ Settings › Agents (owners of the space change it) holds, per space:
   agents: not in `search`, `query`, backlinks, the inbox, boards or `recall`, and `get_object` says
   there is no such object. Nor through the objects agents do see: a relation, a formula, an
   embedded object or a board card that points at one leaves it out (a card shows "(hidden)"), as
-  it does objects in the trash and in spaces the user is not a member of.
+  it does objects in the trash and in spaces the user is not a member of. Saved views name them as
+  `"(hidden)"` (and a value compared with a field of related objects, `Author.title is …`, when the
+  relation can point at one), and `query` with `groupBy` puts objects related to them under no value.
 
 Agents read these with `get_agent_settings` and never change them: only the instructions can be
 proposed, with `suggest_agent_instructions`, which captures the text in the inbox (channel
