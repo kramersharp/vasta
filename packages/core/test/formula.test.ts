@@ -182,6 +182,10 @@ describe('formula fields', () => {
     expect(checkFormula('{body}', order, types.values())).toMatch(/Text blocks/)
     expect(checkFormula('{price} *', order, types.values())).toMatch(/ends too soon/)
     expect(checkFormula('{price} * 2', order, types.values())).toBeUndefined()
+    // Template-only functions and variables never work in a property's formula.
+    expect(checkFormula('ask("Name")', order, types.values())).toBe('ask() is only known in templates')
+    expect(checkFormula('{price} + prop("Qty")', order, types.values())).toBe('prop() is only known in templates')
+    expect(checkFormula('title', order, types.values())).toBe('“title” is only known in templates')
   })
 
   it('knows the kind of value before running', () => {

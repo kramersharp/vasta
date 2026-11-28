@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { z } from 'zod'
 import { COLOR_NAMES } from '@vasta/core'
-import { AGENT_PROPERTY_KINDS, AgentError, type AgentReminderInput, type AgentTools } from './agent.ts'
+import { AGENT_PROPERTY_KINDS, AgentError, ROLLUP_FUNCTIONS, type AgentReminderInput, type AgentTools } from './agent.ts'
 import { NAG_CHANNELS } from './insistent.ts'
 import { ICON_HELP } from './icons.ts'
 
@@ -28,7 +28,7 @@ or the one named by "template", with its questions answered by "answers". Whiteb
 "Whiteboard") hold cards of objects, text, sticky notes, shapes, frames and arrows: read one with
 get_board, change it with edit_board (a Mermaid flowchart becomes a board there too).
 Types may have a description the user wrote (list_types; typeDescription in get_object): follow it
-when writing objects of that type. create_type and update_type make and change types (ask first). Properties may be required, and types may ask for a cover or a tag
+when writing objects of that type. create_type and update_type make and change types (ask first); they can add formulas and rollups. Properties may be required, and types may ask for a cover or a tag
 (every object must have them): a write without them is refused with what is missing. Start a session with
 recall: the user's instructions for agents, the objects they marked as agent context, and what
 matches a topic. Objects are never deleted for good: trash_object moves one to the trash, where
@@ -115,6 +115,29 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
     ({ id }) => run(() => tools.restore(id))
   )
 
+  server.registerTool(
+    'get_agent_settings',
+    {
+      title: 'Get agent settings',
+      description: "A space's settings for agents (Settings › Agents): the user's instructions, whether it is read-only for agents, the objects marked as agent context, and whether the user owns the space. Only owners change them, in the app.",
+      inputSchema: { space },
+      annotations: READ,
+    },
+    ({ space }) => run(() => tools.agentSettings(space))
+  )
+
+  server.registerTool(
+    'suggest_agent_instructions',
+    {
+      title: 'Suggest agent instructions',
+      description:
+        "Propose instructions for agents in a space (what to read first, how to write things). They are not applied: they go to the user's inbox, to copy into Settings › Agents if they agree. Write the whole text the space should have (get_agent_settings shows the current one), in the user's language.",
+      inputSchema: { instructions: z.string().min(1), reason: z.string().optional().describe('Why, in a sentence, for the user'), space },
+      annotations: WRITE,
+    },
+    (input) => run(() => tools.suggestInstructions(strip(input)))
+  )
+
   server.registerTool('list_spaces', { title: 'List spaces', description: "The user's spaces; the default one is marked, and those read-only for agents. Each space's instructions for agents come with it.", annotations: READ }, () => run(() => tools.spaces()))
 
   server.registerTool(
@@ -132,6 +155,10 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
     multiple: z.boolean().optional().describe('A select, person or relation holding several'),
     to: z.array(z.string()).optional().describe('A relation’s target types by name; any type when omitted'),
     withTime: z.boolean().optional().describe('A date with a time of day'),
+    formula: z.string().optional().describe('kind "formula": the expression, fields by name in braces: {Price} * {Quantity}, if({Due} < today(), "late", ""), sum({Tasks.Hours}) for a relation’s field'),
+    relation: z.string().optional().describe('kind "rollup": the relation, by name (added in the same call or already on the type)'),
+    property: z.string().optional().describe('kind "rollup": a property of the related objects, by name (count without one counts them)'),
+    fn: z.enum(ROLLUP_FUNCTIONS).optional().describe('kind "rollup": what to compute (count by default); percent_checked is the share (0–100) of related objects with a checkbox ticked. It is saved as a formula'),
   })
   const typeShape = {
     plural: z.string().optional(),

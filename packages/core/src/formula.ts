@@ -387,9 +387,62 @@ export function checkFormula(expression: string, type: ObjectType, types: Iterab
     if (problem || node.kind !== 'field') return
     const resolved = resolveId(node.field, type, all)
     if (!resolved) problem = `There is no field “${node.field}”`
-    else if (resolved.kind === 'property' && resolved.def.kind === 'rich-text') problem = `Text blocks like “${resolved.def.name}” can't be used in formulas`
+    else {
+      const read = resolved.kind === 'path' ? resolved.inner : resolved
+      if (read.kind === 'property' && read.def.kind === 'rich-text') problem = `Text blocks like “${read.def.name}” can't be used in formulas`
+    }
+  })
+  // A property's formula never runs in a template, where ask(), has(), prop() and the variables are set.
+  walk(tree, (node) => {
+    if (problem) return
+    if (node.kind === 'call' && FUNCTIONS[node.name]?.template) problem = `${node.name}() is only known in templates`
+    else if (node.kind === 'variable') problem = `“${node.name}” is only known in templates`
   })
   return problem
+}
+
+/**
+ * The properties an expression reads through relations (`{Tasks.Hours}`; not `{Tasks}` or a
+ * built-in field like `{Tasks.Title}`). The stored form keeps one property id per field, so it reads
+ * that property only: `anyType` when the relation can point to any type (a type made later with its
+ * own field of that name would be left out), and `types` the target types that have a field of
+ * that name, more than one meaning the others' are left out already. Those that write formulas by
+ * name for someone (agents) refuse both. `readsRelation` names a related formula that reads
+ * relations (or tags) itself: queries load the related objects one relation deep, so filters and
+ * sorts on such a field would read it wrong.
+ */
+export interface RelationFieldRead {
+  field: string
+  relation: string
+  anyType: boolean
+  types: string[]
+  readsRelation?: string
+}
+
+/** The properties an expression reads through relations; see RelationFieldRead. */
+export function relationFields(expression: string, type: ObjectType, types: Iterable<ObjectType>): RelationFieldRead[] {
+  let tree: FormulaNode
+  try {
+    tree = cachedParse(expression)
+  } catch {
+    return []
+  }
+  const all = [...types]
+  const found = new Map<string, RelationFieldRead>()
+  walk(tree, (node) => {
+    if (node.kind !== 'field') return
+    const resolved = resolveId(node.field, type, all)
+    if (resolved?.kind !== 'path' || resolved.inner.kind !== 'property') return
+    const name = fold(resolved.inner.def.name)
+    const having = resolved.targets.filter((t) => t.properties.some((p) => p.kind !== 'rich-text' && fold(p.name) === name))
+    const field = `${resolved.relation.name}.${resolved.inner.def.name}`
+    const anyType = resolved.relation.kind === 'relation' && !resolved.relation.targetTypeIds.length
+    const def = resolved.inner.def
+    // A related formula that reads relations itself is two relations deep, and queries load one.
+    const through = def.kind === 'formula' && formulaReferences(def, all).size > 0 ? { readsRelation: `${ownerOf(def, all)?.name ?? ''}'s "${def.name}"` } : {}
+    found.set(field, { field, relation: resolved.relation.name, anyType, types: having.map((t) => t.name), ...through })
+  })
+  return [...found.values()]
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,6 +1131,69 @@ function kindOf(node: FormulaNode, type: ObjectType | undefined, types: ObjectTy
       )
     }
   }
+}
+
+/**
+ * The kind of what a stored field reference reads (`tasks.estimate`, `title`), or of its items when
+ * it reads a list: `{Tasks.Estimate}` is a list of numbers, so number. Undefined when it can't be told.
+ */
+export function fieldItemKind(field: string, type: ObjectType, types: Iterable<ObjectType>): FormulaKind | undefined {
+  return itemKindOf({ kind: 'field', field }, type, [...types], new Set())
+}
+
+/**
+ * Every kind of value a formula can give: both branches of each `if`, through the formulas it
+ * reads. Undefined when one can't be told, or when a part of it (an `if` inside a sum) may give
+ * more than one. formulaKind tells one kind (the first branch's), enough to pick filter operators.
+ */
+export function formulaKinds(def: FormulaPropertyDef, types: Iterable<ObjectType>): FormulaKind[] | undefined {
+  const all = [...types]
+  return kindsOfDef(def, all, new Set())
+}
+
+function kindsOfDef(def: FormulaPropertyDef, types: ObjectType[], visiting: Set<Id>): FormulaKind[] | undefined {
+  if (visiting.has(def.id)) return undefined
+  let tree: FormulaNode
+  try {
+    tree = cachedParse(def.expression)
+  } catch {
+    return undefined
+  }
+  visiting.add(def.id)
+  try {
+    return kindsOf(tree, ownerOf(def, types), types, visiting)
+  } finally {
+    visiting.delete(def.id)
+  }
+}
+
+function kindsOf(node: FormulaNode, type: ObjectType | undefined, types: ObjectType[], visiting: Set<Id>): FormulaKind[] | undefined {
+  if (node.kind === 'call' && node.name === 'if') {
+    if (kindsOf(node.args[0]!, type, types, visiting)?.length !== 1) return undefined
+    const out = new Set<FormulaKind>()
+    // Without an "otherwise", the value is empty, which every kind reads as missing.
+    for (const arg of node.args.slice(1)) {
+      const kinds = kindsOf(arg, type, types, visiting)
+      if (!kinds) return undefined
+      for (const kind of kinds) out.add(kind)
+    }
+    return [...out]
+  }
+  if (node.kind === 'field') {
+    const resolved = resolveId(node.field, type, types)
+    const read = resolved?.kind === 'path' ? resolved.inner : resolved
+    if (read?.kind === 'property' && read.def.kind === 'formula') {
+      const inner = kindsOfDef(read.def, types, visiting)
+      if (!inner) return undefined
+      if (resolved!.kind === 'property') return inner
+      if (inner.length !== 1) return undefined
+    }
+  }
+  // Anything else gives one kind, when each part of it does.
+  const parts = node.kind === 'call' ? node.args : node.kind === 'unary' ? [node.operand] : node.kind === 'binary' ? [node.left, node.right] : []
+  for (const part of parts) if (kindsOf(part, type, types, visiting)?.length !== 1) return undefined
+  const kind = kindOf(node, type, types, visiting)
+  return kind ? [kind] : undefined
 }
 
 /** The kind of a value, or of its items when it is a list read from fields (`{Tasks.Due}`, `{Tags}`). */

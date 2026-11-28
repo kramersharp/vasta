@@ -58,6 +58,10 @@ export interface NoteInput extends CaptureBase {
   spans?: TextSpan[]
   /** Save each URL in the text as a weblink object too (default true). */
   saveLinks?: boolean
+  /** The day whose note it goes in ("YYYY-MM-DD"), when the caller picked it already; today by default. */
+  day?: string
+  /** Run in the same transaction right before the note is written, to refuse it by throwing. */
+  before?: () => void
 }
 
 export interface WeblinkInput extends CaptureBase {
@@ -218,7 +222,7 @@ export class CaptureService {
       ...(onlyLink ? [] : textToBlocks(text, input.spans)),
       ...links.map((link) => this.embed(link.id, 'wide-card')),
     ]
-    return this.commit(spaceId, input.channel, links, blocks, false, input.destinations, text)
+    return this.commit(spaceId, input.channel, links, blocks, false, input.destinations, text, { ...(input.day ? { day: input.day } : {}), ...(input.before ? { before: input.before } : {}) })
   }
 
   async weblink(input: WeblinkInput): Promise<CaptureResult> {
@@ -371,16 +375,18 @@ export class CaptureService {
    * Write the new objects and append the capture block to today's daily note. Runs without
    * awaiting, so concurrent captures cannot interleave between reading and writing the note.
    */
-  private commit(spaceId: Id, channel = 'api', objects: ObjectRecord[], blocks: DocNode[], alwaysNew = false, destinations?: CaptureDestinations, text?: string): CaptureResult {
+  private commit(spaceId: Id, channel = 'api', objects: ObjectRecord[], blocks: DocNode[], alwaysNew = false, destinations?: CaptureDestinations, text?: string, write: { day?: string; before?: () => void } = {}): CaptureResult {
     const at = this.now()
+    const day = write.day ?? localDay(at, this.timeZone)
     const capture: CaptureInfo = { id: randomUUID(), channel, at }
     const created: ObjectRecord[] = []
     const result = this.store.transaction(() => {
+      write.before?.()
       for (const object of objects) {
         // Reused weblinks already exist; only new objects (or ones the caller marks new) are written.
         if (alwaysNew || !this.store.getObject(object.id)) (this.store.putObject(object), created.push(object))
       }
-      const { dailyNote, page } = recordCapture(this.store, spaceId, localDay(at, this.timeZone), capture, blocks, destinations)
+      const { dailyNote, page } = recordCapture(this.store, spaceId, day, capture, blocks, destinations)
       const standalone = !page && text && (objects.length === 0 || blocks.some((block) => block.type !== 'objectEmbed'))
         ? standaloneCapture(this.store, spaceId, text, at, blocks)
         : undefined
