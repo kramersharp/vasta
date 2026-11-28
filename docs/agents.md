@@ -45,11 +45,14 @@ Code and Codex).
 | `list_types` | A space's types with the user's description of each, its rules, its properties, select options and object counts |
 | `create_type` | A new type in a space: `name`, `plural`, `description` (how its objects are written, which agents follow), `icon`, `color`, `rules` (`cover`, `tags`) and `properties` to add, each described in words: `name`, `kind` (`text`, `rich-text`, `number`, `checkbox`, `url`, `date`, `select` with `options`, `person`, `relation` with `to`, type names), `required`, `multiple`, `withTime`. A name the space already has is refused |
 | `update_type` | Change a type (`type` by name or id): name, plural, description, icon, color, rules, and properties to add. Properties are never removed or changed by agents: that is the user's, in the type's settings |
+| `list_views` | A type's saved views (`type`), or a Query object's view (`query`, by id or title): id, name, layout, filter as `match` and `where`, sort, `groupBy`, table `columns`, `cards`, `swimlanes`, `openIn`, with fields and values by name |
+| `create_view` | A new saved view on a type: `name`, `layout` (`list`, `grid`, `wall`, `gallery`, `table`, `kanban`), `where`/`match` (conditions as in `query`, groups nested two levels deep), one `sort` rule (`manual`: a board's own order), `groupBy`, `columns` (a table's, in order; the others are hidden), `wrap`, `cards` (`fields`, `cover`, `fit`, `preview`, `labels`, `size`, for the layout's cards), `swimlanes` (a board's rows), `openIn`. What the app's view menus do not offer is refused, saying why |
+| `update_view` | Change a type's view (`view` by id or name) or a Query object's view: the same settings, and `name`; what is left out stays, `null` (or `[]` for `where` and `sort`) clears one. Agents do not delete views: views have no trash and sidebar pins open them, so that is the user's, in the app |
 | `search` | Full-text search over titles and text |
 | `get_object` | An object: type (and `typeDescription`), properties in words, tags (nested ones as paths), text fields as Markdown, backlinks (`id`, `title`, `kind`), `coverUrl`, `icon`, `color`, `pinned`, `agentContext`, who wrote it and through which agent, and what its type's rules say it lacks (`missing`) |
 | `get_daily_note` | A day's note (today by default, in the user's time zone), or `id: null` when it does not exist |
 | `write_daily_note` | Append Markdown to a day’s note, creating it with that text if needed |
-| `query` | Objects of some types, filtered and sorted like a query in the app |
+| `query` | Objects of some types, filtered and sorted like a query in the app; a `where` item `{ match, where }` is a group of conditions (and/or, nested), and `groupBy` returns the objects in groups by a field's values (`groups`: `value`, `count`, `objects`; without a value last) |
 | `list_inbox` | Items captured lately (Telegram, quick capture, agents…) |
 | `list_templates` | The space's templates (by type, the default marked) and snippets, with the questions they ask |
 | `create_object` | A new object of a type, with properties and Markdown text; it starts from the type's default template, or `template` by name (`"blank"`: none), its questions answered by `answers`; `tags`, `icon` and `color` too |
@@ -76,7 +79,9 @@ Without `space`, tools use the user's capture space; a space can be named by id 
 named by name, plural or built-in key (`page`, `task`…), properties by name, select values by
 label, related objects by title (missing options and objects are created, like the captures do),
 people (person properties such as a task's Assignee) by username or name, `me` for the user,
-dates as `YYYY-MM-DD`, an ISO date-time, or words the captures read ("friday 15h"). Formula
+dates as `YYYY-MM-DD`, an ISO date-time, or words the captures read ("friday 15h"). In filters
+(`query`, views), `me` and `today` (`today-7`, `today+3`) are the variables the app resolves for
+whoever looks, so a saved view says "assigned to me" or "the last week" for every member. Formula
 properties are computed: `get_object` shows their values, `query` filters and sorts by them, and
 setting one is refused. `get_object` also says who made the object and who changed it last
 (`createdBy`, `updatedBy`, "Name (username)"); `query` filters on them and on person properties

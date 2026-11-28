@@ -3,10 +3,17 @@
 // (@vasta/core/markdown). Every write goes through the store and the change feed like the HTTP
 // routes, so open apps and synced devices see it. See docs/agents.md.
 import { randomUUID } from 'node:crypto'
-import type { ColorName, DateValue, Doc, Filter, FilterOperator, FormulaValue, Icon, Id, ObjectRecord, ObjectSummary, ObjectType, PropertyDef, PropertyValue, QueryDef, User } from '@vasta/core'
+import type { CardLayout, CardSettings, ColorName, DateValue, Doc, Filter, FilterGroup, FilterOperator, FilterValue, FormulaValue, Icon, Id, ObjectRecord, ObjectSummary, ObjectType, PropertyDef, PropertyValue, QueryDef, TableColumn, User, ViewDef, ViewLayout } from '@vasta/core'
 import {
+  BLOCKED_PROPERTY_ID,
   BODY_PROPERTY_ID,
+  OPERATORS,
+  RANK_PROPERTY_ID,
   SOURCE_PROPERTY_ID,
+  UNARY_OPERATORS,
+  fieldKind,
+  groupKeys,
+  splitPath,
   hiddenByTags,
   hiddenTagSet,
   typeRuleProblems,
@@ -565,6 +572,261 @@ export class AgentTools {
     if (problems.length) throw new AgentError(`${type.name} rules: ${problems.join('; ')}. Nothing was saved: give them and try again (list_types shows each type's rules).`)
   }
 
+  // Views ------------------------------------------------------------------------------
+  // Saved views live on a type (its tabs) or are a Query object's own display. Agents make and
+  // change them with fields by name, checked against what the app's view menus offer, so every
+  // view they save is one the app shows and edits. They do not delete views: that has no trash,
+  // and pins in the sidebar point at them (docs/agents.md).
+
+  /** Where views are: a type's, or a Query object's single one. */
+  private viewTarget(input: { space?: string; type?: string; query?: string }, write = false) {
+    if (!!input.type === !!input.query) throw new AgentError('give either "type" (its saved views) or "query" (a Query object, by id or title)')
+    const space = this.space(input.space, write)
+    const all = this.store.listTypes(space.id).filter((t) => !t.deletedAt)
+    if (input.type) return { kind: 'type' as const, space, all, type: this.type(space.id, input.type) }
+    const queryType = builtinTypeId(space.id, 'query')
+    const byId = this.store.getObject(input.query!)
+    const match = byId?.typeId === queryType ? byId : this.store.listObjects(queryType).find((o) => !o.template && fold(o.title) === fold(input.query!))
+    if (!match) throw new AgentError(`no query "${input.query}" in ${space.name}`)
+    const object = this.object(match.id, write)
+    const typeIds = object.query?.typeIds ?? []
+    return { kind: 'query' as const, space, all, object, types: typeIds.length ? all.filter((t) => typeIds.includes(t.id)) : all }
+  }
+
+  /** The saved views of a type, or a Query object's view, with fields by name. */
+  listViews(input: { space?: string; type?: string; query?: string }) {
+    const target = this.viewTarget(input)
+    if (target.kind === 'query') return [this.viewOut({ id: target.object.id, name: target.object.title, layout: 'list', ...target.object.query }, target.types, target.all, true)]
+    return target.type.views.map((v) => this.viewOut(v, [target.type], target.all, false))
+  }
+
+  /** A new view on a type, after its others. */
+  createView(input: AgentViewInput & { space?: string; type: string; name: string }) {
+    const target = this.viewTarget({ ...(input.space ? { space: input.space } : {}), type: input.type }, true)
+    if (target.kind !== 'type') throw new AgentError('give the type')
+    const name = input.name?.trim()
+    if (!name) throw new AgentError('a view needs a name')
+    if (target.type.views.some((v) => fold(v.name) === fold(name))) throw new AgentError(`${target.type.name} already has a view "${name}"`)
+    const view: ViewDef = { id: randomUUID(), name, layout: 'list' }
+    this.applyView(view, input, target.space.id, [target.type], target.all, false)
+    return this.saveViews(target.type, (views) => views.push(view), view.id)
+  }
+
+  /** Change a view of a type (by id or name), or a Query object's view: what is left out stays. */
+  updateView(input: AgentViewInput & { space?: string; type?: string; query?: string; view?: string; name?: string }) {
+    const target = this.viewTarget(input, true)
+    if (target.kind === 'query') {
+      const existing = target.object
+      const query: QueryDef = structuredClone(existing.query ?? { typeIds: [] })
+      this.applyView(query, input, target.space.id, target.types, target.all, true)
+      const object: ObjectRecord = { ...existing, query, updatedAt: this.options.now() }
+      if (input.name !== undefined) {
+        if (!input.name.trim()) throw new AgentError('a view needs a name')
+        object.title = input.name.trim()
+      }
+      const type = this.store.getType(object.typeId)!
+      this.followRules(type, object)
+      const stored = this.store.putObject(object)
+      this.changed(stored)
+      return this.viewOut({ id: stored.id, name: stored.title, layout: 'list', ...stored.query }, target.types, target.all, true)
+    }
+    const { type } = target
+    if (!input.view) throw new AgentError(`give the view to change, by id or name (${type.views.map((v) => v.name).join(', ') || `${type.name} has none yet: create_view makes one`})`)
+    const current = type.views.find((v) => v.id === input.view) ?? type.views.find((v) => fold(v.name) === fold(input.view!))
+    if (!current) throw new AgentError(`${type.name} has no view "${input.view}" (${type.views.map((v) => v.name).join(', ') || 'none yet'})`)
+    const view = structuredClone(current)
+    if (input.name !== undefined) {
+      const name = input.name.trim()
+      if (!name) throw new AgentError('a view needs a name')
+      if (type.views.some((v) => v.id !== view.id && fold(v.name) === fold(name))) throw new AgentError(`${type.name} already has a view "${name}"`)
+      view.name = name
+    }
+    this.applyView(view, input, target.space.id, [type], target.all, false)
+    return this.saveViews(type, (views) => views.splice(views.findIndex((v) => v.id === view.id), 1, view), view.id)
+  }
+
+  /** Save a type's views as the app does (the type through the store and the change feed), and answer with one. */
+  private saveViews(current: ObjectType, change: (views: ViewDef[]) => void, id: Id) {
+    const type: ObjectType = structuredClone(current)
+    change(type.views)
+    type.updatedAt = this.options.now()
+    this.store.putType(type)
+    this.options.feed.emit({ kind: 'type', id: type.id, spaceId: type.spaceId })
+    return this.viewOut(type.views.find((v) => v.id === id)!, [type], this.store.listTypes(type.spaceId), false)
+  }
+
+  /**
+   * Apply what an agent gives to a view (or a query's display), checked against what the app's
+   * menus offer for it: one sort and one grouping field, table columns on tables, cards on boards,
+   * galleries, grids and walls. `query`: a Query object, which can also group by type.
+   */
+  private applyView(view: Omit<ViewDef, 'id' | 'name' | 'layout'> & { layout?: ViewLayout }, input: AgentViewInput, spaceId: Id, types: ObjectType[], all: ObjectType[], query: boolean) {
+    const field = (name: string) => {
+      const found = resolveField(name, types, all)
+      if (splitPath(found.path)) throw new AgentError(`"${name}" is a field of related objects: only filters reach through relations`)
+      return found
+    }
+    const unset = (key: keyof ViewDef) => delete (view as Record<string, unknown>)[key]
+    if (input.layout !== undefined) view.layout = oneOf('layout', AGENT_VIEW_LAYOUTS, input.layout)
+    const layout = view.layout ?? 'list'
+    if (input.where !== undefined) {
+      if (input.where.length) view.filter = this.filterGroup(spaceId, { where: input.where, ...(input.match ? { match: input.match } : {}) }, types, all, true)
+      else unset('filter')
+    } else if (input.match !== undefined && view.filter) view.filter.operator = input.match === 'any' ? 'or' : 'and'
+    if (input.sort !== undefined) {
+      if (input.sort.length > 1) throw new AgentError('a view sorts by one field')
+      const rule = input.sort[0]
+      if (!rule || fold(rule.field) === 'manual') {
+        if (rule && layout !== 'kanban') throw new AgentError('only a board (kanban) has a manual order')
+        unset('sort')
+      } else {
+        const { path, def } = field(rule.field)
+        if (!['title', 'createdAt', 'updatedAt'].includes(path) && !(def && SORT_KINDS.includes(def.kind))) throw new AgentError(`a view cannot sort by ${rule.field}: sort by title, createdAt, updatedAt or a ${SORT_KINDS.join(', ')} property`)
+        view.sort = [{ field: path, direction: rule.direction ?? (path === 'title' ? 'asc' : 'desc') }]
+      }
+    }
+    const groupable = (name: string) => {
+      const { path, def } = field(name)
+      if (!(['tags', 'createdBy', 'updatedBy', ...(query ? ['type'] : [])].includes(path) || (def && GROUP_KINDS.includes(def.kind)))) throw new AgentError(`cannot group by ${name}: group by tags, createdBy, updatedBy${query ? ', type' : ''} or a ${GROUP_KINDS.join(', ')} property`)
+      return path
+    }
+    if (input.groupBy !== undefined) {
+      const before = view.groupBy?.[0]?.field
+      const path = input.groupBy === null ? undefined : groupable(input.groupBy)
+      if (path) view.groupBy = [{ field: path }]
+      else unset('groupBy')
+      // A board's folded columns and their order belong to the field it was grouped by.
+      if (path !== before && view.board) {
+        const { collapsed: _c, columnOrder: _o, ...rest } = view.board
+        view.board = rest
+      }
+    }
+    if (input.swimlanes !== undefined) {
+      if (layout !== 'kanban') throw new AgentError('swimlanes are rows of a board: set layout "kanban"')
+      const { swimlanes: _s, collapsedLanes: _c, laneOrder: _o, ...rest } = view.board ?? {}
+      view.board = input.swimlanes === null ? rest : { ...rest, swimlanes: groupable(input.swimlanes) }
+    }
+    if (input.columns !== undefined || input.wrap !== undefined) {
+      if (layout !== 'table') throw new AgentError('columns are for the table layout: set layout "table"')
+      if (input.columns === null) unset('table')
+      else if (input.columns) view.table = this.columns(input.columns, types, field)
+      if (input.wrap !== undefined) {
+        view.table ??= { columns: [] }
+        if (input.wrap) view.table.wrap = true
+        else delete view.table.wrap
+      }
+    }
+    if (input.cards !== undefined) {
+      if (!isCardLayout(layout)) throw new AgentError(`cards are for the board, gallery, grid and wall layouts, not ${layout}`)
+      const now = layout === 'kanban' ? view.board : view.cards?.[layout]
+      const others = Object.fromEntries(Object.entries(now ?? {}).filter(([key]) => !CARD_KEYS.includes(key as keyof CardSettings)))
+      const card = input.cards === null ? {} : this.cardSettings(input.cards, now, layout, types, field, view.groupBy?.[0]?.field)
+      const next = { ...others, ...card }
+      if (layout === 'kanban') view.board = next
+      else {
+        const cards = { ...view.cards }
+        if (Object.keys(next).length) cards[layout] = next
+        else delete cards[layout]
+        view.cards = cards
+      }
+    }
+    if (input.openIn !== undefined) {
+      if (input.openIn === null) unset('openIn')
+      else view.openIn = oneOf('openIn', ['page', 'pane'] as const, input.openIn)
+    }
+    if (view.board && !Object.keys(view.board).length) unset('board')
+    if (view.cards && !Object.keys(view.cards).length) unset('cards')
+  }
+
+  /**
+   * Table columns from names, in order, shown unless `hidden`; every other field follows hidden, so
+   * the table shows exactly these. The title is always first, as in the app.
+   */
+  private columns(input: AgentColumnInput[], types: ObjectType[], field: (name: string) => { path: string; def?: PropertyDef }) {
+    const fields = [...TABLE_FIELDS, ...types.flatMap((t) => t.properties).filter((p) => p.kind !== 'rich-text').map((p) => p.id)]
+    const columns: TableColumn[] = []
+    for (const column of input) {
+      const { path, def } = field(column.field)
+      if (def?.kind === 'rich-text' || !fields.includes(path)) throw new AgentError(`a table has no column ${column.field}`)
+      if (columns.some((c) => c.field === path)) throw new AgentError(`column ${column.field} is listed twice`)
+      if (column.width !== undefined && (!Number.isInteger(column.width) || column.width < 64 || column.width > 2000)) throw new AgentError(`column ${column.field}: a width is 64 to 2000 pixels`)
+      columns.push({ field: path, ...(column.width ? { width: column.width } : {}), ...(column.hidden && path !== 'title' ? { hidden: true } : {}), ...(column.wrap ? { wrap: true } : {}) })
+    }
+    const title = columns.findIndex((c) => c.field === 'title')
+    if (title < 0) columns.unshift({ field: 'title' })
+    else if (title > 0) columns.unshift(...columns.splice(title, 1))
+    for (const path of new Set(fields)) if (!columns.some((c) => c.field === path)) columns.push({ field: path, hidden: true })
+    return { columns }
+  }
+
+  /** Card settings from words onto what a layout has; values equal to the layout's defaults are left out, as the app saves them. */
+  private cardSettings(input: AgentCardInput, current: CardSettings | undefined, layout: CardLayout | 'kanban', types: ObjectType[], field: (name: string) => { path: string; def?: PropertyDef }, groupField: string | undefined): CardSettings {
+    const out: CardSettings = Object.fromEntries(Object.entries(current ?? {}).filter(([key]) => CARD_KEYS.includes(key as keyof CardSettings)))
+    if (input.fields !== undefined) {
+      if (input.fields === null) delete out.cardFields
+      else {
+        out.cardFields = []
+        for (const name of input.fields) {
+          const { path, def } = field(name)
+          const own = def && types.some((t) => t.properties.includes(def))
+          if (path !== 'tags' && (!own || def.kind === 'rich-text' || def.id === BLOCKED_PROPERTY_ID)) throw new AgentError(`cards cannot show ${name}: show tags or a property of the type that is not rich text`)
+          if (layout === 'kanban' && path === (groupField ?? '')) throw new AgentError(`a board's cards do not show ${name}: it is what the columns are`)
+          if (!out.cardFields.includes(path)) out.cardFields.push(path)
+        }
+      }
+    }
+    const defaults = { cardCover: layout !== 'kanban', cardFit: false, cardPreview: layout !== 'gallery', cardLabels: false, cardSize: 'md' }
+    const given = { cardCover: input.cover, cardFit: input.fit, cardPreview: input.preview, cardLabels: input.labels, cardSize: input.size === undefined ? undefined : oneOf('card size', ['sm', 'md', 'lg'] as const, input.size) }
+    for (const [key, value] of Object.entries(given) as [keyof typeof defaults, unknown][]) {
+      if (value === undefined) continue
+      if (value === defaults[key]) delete out[key]
+      else Object.assign(out, { [key]: value })
+    }
+    return out
+  }
+
+  /** A view as agents read it: fields, values and columns by name, and only the card settings of its layout. */
+  private viewOut(view: Omit<ViewDef, 'layout'> & { layout?: ViewLayout; typeIds?: Id[] }, types: ObjectType[], all: ObjectType[], query: boolean) {
+    const layout = view.layout ?? 'list'
+    const name = (path: string) => fieldName(path, all)
+    const card = layout === 'kanban' ? view.board : isCardLayout(layout) ? view.cards?.[layout] : undefined
+    const cards = card && {
+      ...(card.cardFields ? { fields: card.cardFields.map(name) } : {}),
+      ...(card.cardCover !== undefined ? { cover: card.cardCover } : {}),
+      ...(card.cardFit !== undefined ? { fit: card.cardFit } : {}),
+      ...(card.cardPreview !== undefined ? { preview: card.cardPreview } : {}),
+      ...(card.cardLabels !== undefined ? { labels: card.cardLabels } : {}),
+      ...(card.cardSize ? { size: card.cardSize } : {}),
+    }
+    return {
+      id: view.id,
+      name: view.name,
+      layout,
+      ...(query ? { query: true, types: view.typeIds?.length ? types.map((t) => t.name) : 'all' } : {}),
+      ...(view.filter?.items.length ? this.filterOut(view.filter, all) : {}),
+      ...(view.sort?.length ? { sort: view.sort.map((r) => ({ field: name(r.field), direction: r.direction })) } : layout === 'kanban' ? { sort: [{ field: 'manual', direction: 'asc' }] } : {}),
+      ...(view.groupBy?.[0] ? { groupBy: name(view.groupBy[0].field) } : {}),
+      ...(view.table ? { columns: view.table.columns.filter((c) => !c.hidden).map((c) => ({ field: name(c.field), ...(c.width ? { width: c.width } : {}), ...(c.wrap ? { wrap: true } : {}) })), ...(view.table.wrap ? { wrap: true } : {}) } : {}),
+      ...(cards && Object.keys(cards).length ? { cards } : {}),
+      ...(layout === 'kanban' && view.board?.swimlanes ? { swimlanes: name(view.board.swimlanes) } : {}),
+      ...(view.openIn ? { openIn: view.openIn } : {}),
+    }
+  }
+
+  /** A filter group as agents write one: `{ match, where }`, with fields and values by name. */
+  private filterOut(group: FilterGroup, all: ObjectType[]): { match: 'all' | 'any'; where: unknown[] } {
+    return {
+      match: group.operator === 'or' ? 'any' : 'all',
+      where: group.items.map((item) => {
+        if (item.kind === 'group') return this.filterOut(item, all)
+        const path = splitPath(item.field)
+        const def = all.flatMap((t) => t.properties).find((p) => p.id === (path?.field ?? item.field))
+        const value = item.value?.kind === 'variable' ? variableName(item.value) : item.value && Array.isArray(item.value.value) ? item.value.value.map((id) => this.valueName(path?.field ?? item.field, def, id, all)) : item.value?.value
+        return { field: fieldName(item.field, all), operator: item.operator, ...(value !== undefined ? { value: Array.isArray(value) && value.length === 1 ? value[0] : value } : {}) }
+      }),
+    }
+  }
+
   private summary(object: ObjectSummary) {
     const type = this.store.getType(object.typeId)
     return {
@@ -1004,35 +1266,152 @@ export class AgentTools {
    * Objects of some types (names or ids; all types when empty), filtered and sorted like a query
    * in the app. Fields are property names (or ids), a relation's field as "Author.Country", or
    * built-in fields: title, tags, createdAt, updatedAt, createdBy, updatedBy, date, type. Select values
-   * are option labels; people are usernames or names ("me": the user).
+   * are option labels; people are usernames or names ("me": the user). Conditions nest in groups
+   * (`{ match, where }`); with `groupBy`, the objects come in groups by that field's values.
    */
-  query(options: { space?: string; types?: string[]; where?: AgentFilter[]; match?: 'all' | 'any'; sort?: { field: string; direction?: 'asc' | 'desc' }[]; limit?: number } = {}) {
+  query(options: { space?: string; types?: string[]; where?: AgentWhere[]; match?: 'all' | 'any'; sort?: { field: string; direction?: 'asc' | 'desc' }[]; groupBy?: string; limit?: number } = {}) {
     const space = this.space(options.space)
     const types = (options.types ?? []).map((t) => this.type(space.id, t))
     const all = this.store.listTypes(space.id).filter((t) => !t.deletedAt)
-    const field = (name: string) => resolveField(name, types.length ? types : all, all)
+    const among = types.length ? types : all
+    const field = (name: string) => resolveField(name, among, all)
+    const filter = options.where?.length ? this.filterGroup(space.id, { where: options.where, ...(options.match ? { match: options.match } : {}) }, among, all, false) : undefined
     const query: QueryDef = {
       typeIds: types.map((t) => t.id),
-      ...(options.where?.length
-        ? {
-            filter: {
-              kind: 'group',
-              operator: options.match === 'any' ? 'or' : 'and',
-              items: options.where.map((w): Filter => {
-                const { path, def } = field(w.field)
-                const person = def?.kind === 'person' || path === 'createdBy' || path === 'updatedBy'
-                const value = def?.kind === 'select' ? selectValue(def, w.value) : person ? this.personValue(space.id, w.value) : w.value
-                return { kind: 'filter', field: path, operator: w.operator, ...(value !== undefined ? { value: { kind: 'literal', value } } : {}) }
-              }),
-            },
-          }
-        : {}),
+      ...(filter ? { filter } : {}),
       ...(options.sort?.length ? { sort: options.sort.map((r) => ({ field: field(r.field).path, direction: r.direction ?? 'asc' })) } : {}),
     }
+    const group = options.groupBy ? field(options.groupBy) : undefined
+    if (group && (splitPath(group.path) || group.def?.kind === 'rich-text')) throw new AgentError(`results cannot be grouped by "${options.groupBy}"`)
     const rows = querySpace(this.store, space.id, { query, today: this.captures.today(), timeZone: this.captures.timeZone, me: this.options.user.id, people: this.store.people(space.id) }, this.options.now())
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500)
     const seen = rows.filter((o) => this.visible(o))
-    return { total: seen.length, objects: seen.slice(0, limit).map((o) => this.summary(o)) }
+    if (!group) return { total: seen.length, objects: seen.slice(0, limit).map((o) => this.summary(o)) }
+    return { total: seen.length, groupBy: options.groupBy, groups: this.groups(seen, group.path, group.def, all, limit) }
+  }
+
+  /**
+   * Objects in groups by a field's values, as a grouped view shows them: a select's options in
+   * their order, days in order, anything else largest first; objects without a value last. One
+   * object is in every group it has a value of (each of its tags).
+   */
+  private groups(objects: ObjectSummary[], path: string, def: PropertyDef | undefined, all: ObjectType[], limit: number) {
+    const context = { types: new Map(all.map((t) => [t.id, t])), today: this.captures.today(), timeZone: this.captures.timeZone }
+    const buckets = new Map<string, ObjectSummary[]>()
+    const none: ObjectSummary[] = []
+    const ids = fieldKind(path, def, all) === 'ids'
+    for (const object of objects) {
+      // What agents may not see (a hidden related object) names no group.
+      const keys = groupKeys(object, path, context).filter((key) => !ids || path === 'type' || def?.kind === 'select' || def?.kind === 'person' || path === 'createdBy' || path === 'updatedBy' || this.visibleId(key))
+      if (!keys.length) none.push(object)
+      for (const key of keys) buckets.set(key, [...(buckets.get(key) ?? []), object])
+    }
+    let keys = [...buckets.keys()]
+    if (def?.kind === 'select') keys = def.options.map((o) => o.id).filter((id) => buckets.has(id))
+    else if (fieldKind(path, def, all) === 'date') keys.sort()
+    else keys.sort((a, b) => buckets.get(b)!.length - buckets.get(a)!.length)
+    const out: { value: string | null; count: number; objects: ReturnType<AgentTools['summary']>[] }[] = keys.map((key) => ({ value: this.valueName(path, def, key, all), count: buckets.get(key)!.length, objects: buckets.get(key)!.slice(0, limit).map((o) => this.summary(o)) }))
+    if (none.length) out.push({ value: null, count: none.length, objects: none.slice(0, limit).map((o) => this.summary(o)) })
+    return out
+  }
+
+  /** An id a field holds as agents name it: an option's label, a person, a tag's path, a type's or an object's title. */
+  private valueName(path: string, def: PropertyDef | undefined, id: string, all: ObjectType[]): string {
+    if (def?.kind === 'select') return def.options.find((o) => o.id === id)?.label ?? id
+    if (def?.kind === 'person' || path === 'createdBy' || path === 'updatedBy') return this.store.getUser(id)?.username ?? id
+    if (path === 'type') return all.find((t) => t.id === id)?.name ?? id
+    if (path === 'tags') return tagPath(id, (tag) => this.store.getObjectSummaries([tag])[0])
+    if (def?.kind === 'relation' || path === 'collections') return this.titleOf(id) ?? id
+    return id
+  }
+
+  /**
+   * A filter group from conditions in words, nested in `{ match, where }` groups. `strict` (saved
+   * views): every field, operator and value must be one the app's filter editor offers, and values
+   * must name what exists, so the view shows what was meant; "me" and "today" ("today-7") are kept
+   * as the variables the app resolves for whoever looks.
+   */
+  private filterGroup(spaceId: Id, input: { where: AgentWhere[]; match?: 'all' | 'any' }, types: ObjectType[], all: ObjectType[], strict: boolean, depth = 0): FilterGroup {
+    // The app's filter editor nests groups two levels deep.
+    if (strict && depth > 2) throw new AgentError('filter groups nest two levels deep at most, as in the app')
+    return {
+      kind: 'group',
+      operator: input.match === 'any' ? 'or' : 'and',
+      items: input.where.map((item) => ('where' in item ? this.filterGroup(spaceId, item, types, all, strict, depth + 1) : this.condition(spaceId, item, types, all, strict))),
+    }
+  }
+
+  private condition(spaceId: Id, input: AgentFilter, types: ObjectType[], all: ObjectType[], strict: boolean): Filter {
+    const { path, def } = resolveField(input.field, types, all)
+    const inner = splitPath(path)?.field ?? path
+    const kind = fieldKind(inner, def, all)
+    if (strict) {
+      if (def?.kind === 'rich-text') throw new AgentError(`${input.field} is rich text: filter on title or another field`)
+      if (!OPERATORS[kind].includes(input.operator)) throw new AgentError(`${input.field}: "${input.operator}" does not apply to it (${OPERATORS[kind].join(', ')})`)
+    }
+    const filter: Filter = { kind: 'filter', field: path, operator: input.operator }
+    if (UNARY_OPERATORS.includes(input.operator)) return filter
+    const value = this.filterValue(spaceId, input, inner, def, kind, strict)
+    return value ? { ...filter, value } : filter
+  }
+
+  private filterValue(spaceId: Id, input: AgentFilter, inner: string, def: PropertyDef | undefined, kind: ReturnType<typeof fieldKind>, strict: boolean): FilterValue | undefined {
+    const raw = input.value
+    if (raw === undefined) {
+      if (strict) throw new AgentError(`${input.field} ${input.operator}: give a value`)
+      return undefined
+    }
+    const person = def?.kind === 'person' || inner === 'createdBy' || inner === 'updatedBy'
+    if (person && typeof raw === 'string' && fold(raw) === 'me') return { kind: 'variable', name: 'me' }
+    const today = kind === 'date' && typeof raw === 'string' ? /^today\s*([+-]\s*\d+)?$/i.exec(raw.trim()) : null
+    if (today) return { kind: 'variable', name: 'today', ...(today[1] ? { offsetDays: Number(today[1].replace(/\s/g, '')) } : {}) }
+    if (!strict) {
+      const value = def?.kind === 'select' ? selectValue(def, raw) : person ? this.personValue(spaceId, raw) : raw
+      return value === undefined ? undefined : { kind: 'literal', value }
+    }
+    const where = `${input.field} ${input.operator}`
+    if (kind === 'number') {
+      const number = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() ? Number(raw) : NaN
+      if (!Number.isFinite(number)) throw new AgentError(`${where}: give a number`)
+      return { kind: 'literal', value: number }
+    }
+    if (kind === 'date') {
+      if (typeof raw !== 'string' || Number.isNaN(Date.parse(raw))) throw new AgentError(`${where}: give a date as YYYY-MM-DD, or "today" ("today-7", "today+3")`)
+      return { kind: 'literal', value: raw }
+    }
+    if (kind !== 'ids') {
+      if (Array.isArray(raw)) throw new AgentError(`${where}: give one value`)
+      return { kind: 'literal', value: String(raw) }
+    }
+    const names = (Array.isArray(raw) ? raw : [String(raw)]).map((n) => n.trim()).filter(Boolean)
+    if (!names.length) throw new AgentError(`${where}: give a value`)
+    return { kind: 'literal', value: names.map((name) => this.idOf(spaceId, input.field, inner, def, name)) }
+  }
+
+  /** What a name in an ids filter stands for: an option, a person, a tag, a type or an object; refused when nothing is. */
+  private idOf(spaceId: Id, field: string, inner: string, def: PropertyDef | undefined, name: string): Id {
+    if (def?.kind === 'select') {
+      const option = def.options.find((o) => o.id === name || fold(o.label) === fold(name))
+      if (!option) throw new AgentError(`${field} has no option "${name}" (${def.options.map((o) => o.label).join(', ') || 'it has none'})`)
+      return option.id
+    }
+    if (def?.kind === 'person' || inner === 'createdBy' || inner === 'updatedBy') {
+      const found = findPerson(this.store.people(spaceId), name, this.options.user.id)
+      if (!found) throw new AgentError(`${field}: no member "${name}" in this space`)
+      return found.id
+    }
+    if (inner === 'type') return this.type(spaceId, name).id
+    if (inner === 'tags') {
+      const [id] = this.tagIds(spaceId, [name])
+      if (!id || this.hiddenTags(spaceId).has(id)) throw new AgentError(`${field}: no tag "${name}"`)
+      return id
+    }
+    const typeIds = def?.kind === 'relation' ? def.targetTypeIds : inner === 'collections' ? [builtinTypeId(spaceId, 'collection')] : []
+    const byId = this.store.getObjectSummaries([name])[0]
+    const candidates = byId ? [byId] : typeIds.length ? typeIds.flatMap((id) => this.store.listObjects(id)) : this.store.listSpaceObjects(spaceId)
+    const found = candidates.find((o) => o.spaceId === spaceId && !o.deletedAt && !o.template && (o.id === name || fold(o.title) === fold(name)) && this.visible(o))
+    if (!found) throw new AgentError(`${field}: no object "${name}"`)
+    return found.id
   }
 
   /** Usernames or names (or "me") as the user ids a person filter compares; unknown ones stay as given. */
@@ -1700,6 +2079,71 @@ export interface AgentFilter {
   field: string
   operator: FilterOperator
   value?: string | number | boolean | string[]
+}
+
+/** A group of conditions (or of further groups) that must all hold, or any. */
+export interface AgentFilterGroup {
+  match?: 'all' | 'any'
+  where: AgentWhere[]
+}
+export type AgentWhere = AgentFilter | AgentFilterGroup
+
+/** The layouts the app's view menus offer (`embed` is only what Capacities imports bring). */
+export const AGENT_VIEW_LAYOUTS = ['list', 'grid', 'wall', 'gallery', 'table', 'kanban'] as const
+
+export interface AgentColumnInput {
+  field: string
+  width?: number
+  hidden?: boolean
+  wrap?: boolean
+}
+
+export interface AgentCardInput {
+  /** Fields on the cards, in order (properties by name, "tags"); null: automatic. */
+  fields?: string[] | null
+  cover?: boolean
+  fit?: boolean
+  preview?: boolean
+  labels?: boolean
+  size?: string
+}
+
+/** A view's settings as agents give them (create_view, update_view): what is left out stays. */
+export interface AgentViewInput {
+  layout?: string
+  /** The filter's conditions (`[]` clears it), and whether all or any must hold. */
+  where?: AgentWhere[]
+  match?: 'all' | 'any'
+  /** One rule (`[]` clears it; "manual" is a board's own order). */
+  sort?: { field: string; direction?: 'asc' | 'desc' }[]
+  groupBy?: string | null
+  columns?: AgentColumnInput[] | null
+  wrap?: boolean
+  cards?: AgentCardInput | null
+  swimlanes?: string | null
+  openIn?: string | null
+}
+
+/** Property kinds a view sorts and groups by, as its menus offer. */
+const SORT_KINDS: PropertyDef['kind'][] = ['date', 'number', 'text', 'select', 'formula']
+const GROUP_KINDS: PropertyDef['kind'][] = ['select', 'relation', 'person', 'date']
+/** Built-in fields a table shows as columns. */
+const TABLE_FIELDS = ['title', 'tags', 'type', 'collections', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy', 'createdVia', 'updatedVia', 'date']
+const CARD_KEYS: (keyof CardSettings)[] = ['cardFields', 'cardCover', 'cardFit', 'cardPreview', 'cardLabels', 'cardSize']
+const isCardLayout = (layout: ViewLayout): layout is CardLayout | 'kanban' => layout === 'kanban' || layout === 'grid' || layout === 'wall' || layout === 'gallery'
+
+/** A field path by name: a property's, "Relation.Field" through a relation, a built-in field as it is. */
+function fieldName(path: string, all: ObjectType[]): string {
+  const props = all.flatMap((t) => t.properties)
+  const named = (id: string) => (id === RANK_PROPERTY_ID ? 'manual' : (props.find((p) => p.id === id)?.name ?? id))
+  const split = splitPath(path)
+  return split ? `${named(split.relation)}.${named(split.field)}` : named(path)
+}
+
+/** A filter variable as agents write it: "me", "today", "today-7", "parent"… */
+function variableName(value: Extract<FilterValue, { kind: 'variable' }>): string {
+  if (value.name === 'today') return value.offsetDays ? `today${value.offsetDays > 0 ? '+' : ''}${value.offsetDays}` : 'today'
+  return value.field ? `${value.name}.${value.field}` : value.name
 }
 
 const BUILT_IN_FIELDS = ['title', 'tags', 'collections', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy', 'createdVia', 'updatedVia', 'date', 'type']

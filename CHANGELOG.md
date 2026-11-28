@@ -6,6 +6,16 @@ GitHub release page.
 
 ## Unreleased
 
+### Added
+
+- **Agents can manage saved views.** Through the MCP endpoint (and `vasta tool`), agents list a
+  type's views or a Query object's view (`list_views`), make new ones (`create_view`) and change
+  them (`update_view`): layout, filters with nested and/or groups, sort, grouping, table columns
+  and card settings, with properties by name. Anything the app could not show is refused with the
+  reason; read-only and hidden spaces are respected, and agents never delete views.
+- **`query` for agents groups and nests.** It takes `groupBy` (results in groups by a field's
+  values) and and/or groups of conditions, like the app's filter editor.
+
 ## 0.14.0 (2026-11-24)
 
 ### Added

@@ -5,7 +5,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { z } from 'zod'
 import { COLOR_NAMES } from '@vasta/core'
-import { AGENT_PROPERTY_KINDS, AgentError, type AgentReminderInput, type AgentTools } from './agent.ts'
+import { AGENT_PROPERTY_KINDS, AGENT_VIEW_LAYOUTS, AgentError, type AgentReminderInput, type AgentTools } from './agent.ts'
 import { NAG_CHANNELS } from './insistent.ts'
 import { ICON_HELP } from './icons.ts'
 
@@ -28,7 +28,7 @@ or the one named by "template", with its questions answered by "answers". Whiteb
 "Whiteboard") hold cards of objects, text, sticky notes, shapes, frames and arrows: read one with
 get_board, change it with edit_board (a Mermaid flowchart becomes a board there too).
 Types may have a description the user wrote (list_types; typeDescription in get_object): follow it
-when writing objects of that type. create_type and update_type make and change types (ask first). Properties may be required, and types may ask for a cover or a tag
+when writing objects of that type. create_type and update_type make and change types (ask first). list_views, create_view and update_view read, make and change a type's saved views or a Query object's view (ask first; views are never deleted by agents). Properties may be required, and types may ask for a cover or a tag
 (every object must have them): a write without them is refused with what is missing. Start a session with
 recall: the user's instructions for agents, the objects they marked as agent context, and what
 matches a topic. Objects are never deleted for good: trash_object moves one to the trash, where
@@ -48,6 +48,21 @@ const properties = z
 const tags = z.array(z.string()).optional().describe('Tag titles; a path like "recipe/breakfast" names a nested tag. Tags the space does not have yet are created.')
 const icon = z.string().nullable().optional().describe(`Its icon: ${ICON_HELP}. null removes it.`)
 const color = z.enum(COLOR_NAMES).nullable().optional().describe(`Its color (a tag's chips): ${COLOR_NAMES.join(', ')}. null goes back to the default.`)
+
+const OPERATORS = ['is', 'is-not', 'contains', 'not-contains', 'starts-with', 'is-empty', 'is-not-empty', 'is-checked', 'is-not-checked', 'gt', 'gte', 'lt', 'lte', 'before', 'after'] as const
+const condition = z.object({
+  field: z.string(),
+  operator: z.enum(OPERATORS),
+  value: z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]).optional(),
+})
+const match = z.enum(['all', 'any']).optional().describe('Whether every condition must hold (default) or any')
+// Groups nest two levels deep, as in the app's filter editor; spelled out rather than recursive.
+const inner = z.object({ match, where: z.array(condition) })
+const group = z.object({ match, where: z.array(z.union([condition, inner])) })
+const where = z
+  .array(z.union([condition, group]))
+  .optional()
+  .describe('Conditions; a {match, where} item is a group of them (two levels deep at most), e.g. [{field:"Status",operator:"is",value:"Done"},{match:"any",where:[…]}]')
 
 type Result = { content: { type: 'text'; text: string }[]; isError?: boolean }
 
@@ -162,6 +177,72 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
       annotations: WRITE,
     },
     (input) => run(() => tools.updateType(strip(input) as never))
+  )
+
+  const viewTarget = {
+    space,
+    type: z.string().optional().describe('A type, by name or id: its saved views (the tabs on its page)'),
+    query: z.string().optional().describe('A Query object, by id or title: its one view; give this or type'),
+  }
+  const viewShape = {
+    layout: z.enum(AGENT_VIEW_LAYOUTS).optional(),
+    where,
+    match,
+    sort: z.array(z.object({ field: z.string(), direction: z.enum(['asc', 'desc']).optional() })).max(1).optional().describe('One rule: title, createdAt, updatedAt or a date, number, text, select or formula property; "manual" (a board’s dragged order); [] clears it'),
+    groupBy: z.string().nullable().optional().describe('Group by tags, createdBy, updatedBy or a select, relation, person or date property (a board’s columns); null: no grouping'),
+    columns: z
+      .array(z.object({ field: z.string(), width: z.number().int().optional().describe('Pixels, 64 to 2000'), hidden: z.boolean().optional(), wrap: z.boolean().optional() }))
+      .nullable()
+      .optional()
+      .describe('Table layout: exactly these columns, in order (title first); null: the default columns'),
+    wrap: z.boolean().optional().describe('Table layout: long values take several lines'),
+    cards: z
+      .object({
+        fields: z.array(z.string()).nullable().optional().describe('Properties by name (and "tags") on the cards, in order; null: automatic'),
+        cover: z.boolean().optional(),
+        fit: z.boolean().optional().describe('Fit the whole image instead of cropping it'),
+        preview: z.boolean().optional().describe('The text excerpt'),
+        labels: z.boolean().optional().describe('Property names before values'),
+        size: z.enum(['sm', 'md', 'lg']).optional(),
+      })
+      .nullable()
+      .optional()
+      .describe('Board (kanban), gallery, grid and wall layouts: how its cards look; null: the defaults'),
+    swimlanes: z.string().nullable().optional().describe('Board: a second grouping in rows, a field as for groupBy'),
+    openIn: z.enum(['page', 'pane']).nullable().optional().describe('Where a click opens an object; null: as its type says'),
+  }
+
+  server.registerTool(
+    'list_views',
+    {
+      title: 'List views',
+      description: 'The saved views of a type (or the one view of a Query object): id, name, layout, filter (as {match, where}), sort, groupBy, table columns, cards, with fields and values by name as create_view and update_view take them.',
+      inputSchema: viewTarget,
+      annotations: READ,
+    },
+    (input) => run(() => tools.listViews(strip(input)))
+  )
+
+  server.registerTool(
+    'create_view',
+    {
+      title: 'Create a view',
+      description: 'A new saved view on a type (a tab on its page): a layout, a filter, one sort, a grouping, table columns, card settings. Fields are property names or built-in fields, values option labels, tag paths, titles, usernames; "me" and "today" ("today-7") stay variables. Anything the app could not show is refused. Ask the user first.',
+      inputSchema: { space, type: z.string().describe('The type, by name or id'), name: z.string(), ...viewShape },
+      annotations: WRITE,
+    },
+    (input) => run(() => tools.createView(strip(input) as never))
+  )
+
+  server.registerTool(
+    'update_view',
+    {
+      title: 'Change a view',
+      description: 'Change a saved view of a type (by id or name) or a Query object’s view: what is left out stays. Agents do not delete views (that is the user’s, in the app). Ask the user first.',
+      inputSchema: { ...viewTarget, view: z.string().optional().describe('A type’s view, by id or name'), name: z.string().optional().describe('A new name (a query: its title)'), ...viewShape },
+      annotations: { ...WRITE, idempotentHint: true },
+    },
+    (input) => run(() => tools.updateView(strip(input) as never))
   )
 
   server.registerTool(
@@ -319,22 +400,15 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
       inputSchema: {
         space,
         types: z.array(z.string()).optional().describe('Type names or ids; all types when omitted'),
-        where: z
-          .array(
-            z.object({
-              field: z.string(),
-              operator: z.enum(['is', 'is-not', 'contains', 'not-contains', 'starts-with', 'is-empty', 'is-not-empty', 'is-checked', 'is-not-checked', 'gt', 'gte', 'lt', 'lte', 'before', 'after']),
-              value: z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]).optional(),
-            })
-          )
-          .optional(),
-        match: z.enum(['all', 'any']).optional().describe('Whether every condition must hold (default) or any'),
+        where,
+        match,
         sort: z.array(z.object({ field: z.string(), direction: z.enum(['asc', 'desc']).optional() })).optional(),
-        limit: z.number().int().min(1).max(500).optional(),
+        groupBy: z.string().optional().describe('A field to group the results by (a select, tags, a relation, a person, a date…): groups of objects by its values, objects without one last'),
+        limit: z.number().int().min(1).max(500).optional().describe('Most objects (in each group, when grouped)'),
       },
       annotations: READ,
     },
-    (input) => run(() => tools.query(strip(input)))
+    (input) => run(() => tools.query(strip(input) as never))
   )
 
   server.registerTool(

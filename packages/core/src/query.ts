@@ -434,6 +434,24 @@ export function sortKey(object: ObjectSummary, field: string, context: QueryCont
   }
 }
 
+/**
+ * The values an object is grouped under by a field: each id of an ids field (a tag, an option, a
+ * related object, a person), a date's day, or any other value as text; none when it is empty.
+ */
+export function groupKeys(object: ObjectSummary, field: string, context: QueryContext): string[] {
+  const value = readField(object, field, context)
+  switch (value.kind) {
+    case 'empty':
+      return []
+    case 'ids':
+      return value.value
+    case 'date':
+      return [value.day]
+    default:
+      return [String(value.value)]
+  }
+}
+
 export function sortObjects(objects: ObjectSummary[], rules: SortRule[] | undefined, context: QueryContext): ObjectSummary[] {
   if (!rules?.length) return [...objects]
   // Keys are read once per object: formulas would otherwise run at every comparison.
