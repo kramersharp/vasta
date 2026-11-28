@@ -32,15 +32,20 @@ export class RangeNotSatisfiableError extends Error {
   }
 }
 
+/** Longest extension a media key keeps (a longer one is left out). */
+export const MAX_MEDIA_EXTENSION = 16
+
 /** "<sha256>.<extension>", the extension taken from the file name. */
 export function mediaKey(data: Uint8Array, name: string): string {
   const hash = createHash('sha256').update(data).digest('hex')
   const extension = path.extname(name).slice(1).toLowerCase().replace(/[^a-z0-9]/g, '')
-  return extension ? `${hash}.${extension}` : hash
+  return extension && extension.length <= MAX_MEDIA_EXTENSION ? `${hash}.${extension}` : hash
 }
 
+const MEDIA_KEY = new RegExp(`^[a-f0-9]{64}(\\.[a-z0-9]{1,${MAX_MEDIA_EXTENSION}})?$`)
+
 export function checkMediaKey(key: string): string {
-  if (!/^[a-f0-9]{64}(\.[a-z0-9]+)?$/.test(key)) throw new Error(`invalid media key: ${key}`)
+  if (!MEDIA_KEY.test(key)) throw new Error(`invalid media key: ${key}`)
   return key
 }
 

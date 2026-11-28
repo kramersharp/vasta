@@ -10,6 +10,7 @@ import { AccountService } from '../src/accounts.ts'
 import { createApp } from '../src/app.ts'
 import { CaptureService } from '../src/capture.ts'
 import { ChangeFeed } from '../src/events.ts'
+import { ExpectedMedia, TooManyExpected } from '../src/media.ts'
 import { Migration, parseTarget, type MigrationState } from '../src/transfer.ts'
 
 const PASSWORD = 'correct horse'
@@ -184,6 +185,29 @@ describe('moving notes to another server', () => {
     expect(await (await put(eve, capacitiesKey, bytes(5))).json()).toEqual(refused)
     expect(await (await eve('/api/import/media', json({ keys: [capacitiesKey], spaceId: mine.id }))).json()).toEqual({ missing: [capacitiesKey] })
     expect((await put(eve, capacitiesKey, bytes(5))).status).toBe(204)
+
+    // Keys with long extensions are not media keys, and the request has a size limit.
+    const long = `${'a'.repeat(64)}.${'x'.repeat(200)}`
+    expect(await (await eve('/api/import/media', json({ keys: [long], spaceId: mine.id }))).json()).toEqual({ missing: [] })
+    expect((await put(eve, long, bytes(6))).status).toBe(400)
+    expect((await eve('/api/import/media', json({ keys: ['x'.repeat(9 * 1024 * 1024)], spaceId: mine.id }))).status).toBe(413)
+  })
+
+  it('remembers a bounded number of files an import asked for, per user and in all', () => {
+    const clock = { now: 0 }
+    const expected = new ExpectedMedia({ perUser: 2, total: 3, ttlMs: 1000, now: () => clock.now })
+    expected.add('ana', ['a', 'b'])
+    expected.add('ana', ['a'])
+    expect(() => expected.add('ana', ['c'])).toThrow(TooManyExpected)
+    expected.add('eve', ['d'])
+    expect(() => expected.add('bob', ['e'])).toThrow(TooManyExpected)
+    expect([expected.has('ana', 'a'), expected.has('ana', 'c'), expected.has('eve', 'a')]).toEqual([true, false, false])
+    expected.delete('ana', 'a')
+    expected.add('bob', ['e'])
+    clock.now = 1001
+    expect(expected.has('bob', 'e')).toBe(false)
+    expected.add('carl', ['f', 'g'])
+    expect(expected.size).toBe(2)
   })
 
   it('refuses rows whose ids are already in another space, and leaves those rows where they are', async () => {

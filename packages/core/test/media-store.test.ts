@@ -5,7 +5,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { mediaKey, parseRange, RangeNotSatisfiableError, type MediaStore } from '../src/media-store.ts'
+import { checkMediaKey, mediaKey, parseRange, RangeNotSatisfiableError, type MediaStore } from '../src/media-store.ts'
 import { NodeMediaStore } from '../src/media-store-node.ts'
 import { S3MediaStore, s3SettingsFromEnv } from '../src/media-store-s3.ts'
 
@@ -58,5 +58,16 @@ describe('parseRange', () => {
     expect(parseRange('items=0-1', 10)).toBeUndefined()
     expect(() => parseRange('bytes=10-', 10)).toThrow(RangeNotSatisfiableError)
     expect(() => parseRange('bytes=5-2', 10)).toThrow(RangeNotSatisfiableError)
+  })
+})
+
+describe('media keys', () => {
+  it('keep short extensions and leave out long ones', () => {
+    const data = new TextEncoder().encode('x')
+    const hash = mediaKey(data, 'x')
+    expect(mediaKey(data, 'Movie.WebManifest')).toBe(`${hash}.webmanifest`)
+    expect(mediaKey(data, `x.${'a'.repeat(17)}`)).toBe(hash)
+    expect(checkMediaKey(`${hash}.${'a'.repeat(16)}`)).toBe(`${hash}.${'a'.repeat(16)}`)
+    expect(() => checkMediaKey(`${hash}.${'a'.repeat(17)}`)).toThrow('invalid media key')
   })
 })

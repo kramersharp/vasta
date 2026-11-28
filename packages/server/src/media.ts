@@ -45,3 +45,57 @@ export async function pushMediaFolder(folder: string, to: MediaStore, onFile?: (
   }
   return result
 }
+
+export class TooManyExpected extends Error {}
+
+/**
+ * The files imports asked for and may now send (POST /api/import/media, then PUT), by user, for
+ * `ttlMs`; at most `perUser` for one user and `total` for everyone. Kept in memory.
+ */
+export class ExpectedMedia {
+  private readonly byUser = new Map<string, Map<string, number>>()
+  private count = 0
+  private readonly options: { perUser: number; total: number; ttlMs: number; now: () => number }
+
+  constructor(options: { perUser: number; total: number; ttlMs: number; now?: () => number }) {
+    this.options = { now: Date.now, ...options }
+  }
+
+  get size() {
+    return this.count
+  }
+
+  has(userId: string, key: string): boolean {
+    return (this.byUser.get(userId)?.get(key) ?? 0) > this.options.now()
+  }
+
+  /** Expect these keys from the user; refused whole when that would pass a limit. */
+  add(userId: string, keys: string[]) {
+    const now = this.options.now()
+    const mine = this.byUser.get(userId) ?? new Map<string, number>()
+    this.prune(userId, mine, now)
+    const added = new Set(keys.filter((key) => !mine.has(key))).size
+    if (mine.size + added > this.options.perUser) throw new TooManyExpected('too many files are waiting to be sent; send those first')
+    if (this.count + added > this.options.total) for (const [user, theirs] of this.byUser) this.prune(user, theirs, now)
+    if (this.count + added > this.options.total) throw new TooManyExpected('the server is waiting for too many files; try again later')
+    for (const key of keys) {
+      if (!mine.has(key)) this.count++
+      mine.set(key, now + this.options.ttlMs)
+    }
+    if (mine.size) this.byUser.set(userId, mine)
+  }
+
+  delete(userId: string, key: string) {
+    const mine = this.byUser.get(userId)
+    if (mine?.delete(key)) this.count--
+  }
+
+  private prune(userId: string, keys: Map<string, number>, now: number) {
+    for (const [key, until] of keys) {
+      if (until > now) continue
+      keys.delete(key)
+      this.count--
+    }
+    if (!keys.size) this.byUser.delete(userId)
+  }
+}

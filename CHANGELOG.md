@@ -11,7 +11,8 @@ GitHub release page.
 - **Import and sync check the ids of rows.** Rows whose ids already belong to another space, or
   were made for one (built-in types, daily notes), are refused, and a stored row never changes space.
 - **Import takes only the files its notes use.** The server accepts a file sent to an import only
-  when that import asked for it.
+  when that import asked for it, and keeps a bounded list of the files it waits for. Media keys keep
+  extensions of up to 16 characters.
 - **Sync keeps refused changes out of the server's clock.** A change the server refuses no longer
   moves its clock forward.
 - **Space invites follow their maker's role.** An invite into a space opens only while the account

@@ -136,7 +136,7 @@ async function mediaKey(data: Uint8Array, name: string): Promise<string> {
   const hash = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('')
   const dot = name.lastIndexOf('.')
   const extension = dot === -1 ? '' : name.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '')
-  return extension ? `${hash}.${extension}` : hash
+  return extension && extension.length <= 16 ? `${hash}.${extension}` : hash
 }
 
 /** Import one space folder of the export into a space. */

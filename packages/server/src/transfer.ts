@@ -27,6 +27,8 @@ const TABLE_ORDER: SyncTable[] = ['spaces', 'types', 'calendar_sources', 'object
 /** Largest batch the sender makes (JSON characters); the receiver takes a little more. */
 const BATCH_CHARS = 4 * 1024 * 1024
 export const MAX_IMPORT_BYTES = 2 * BATCH_CHARS
+/** Files asked about in one POST /api/import/media. */
+const MEDIA_QUESTION_KEYS = 1000
 
 /**
  * Write a batch for `userId`. A new space becomes theirs (owner); rows of a space that exists must
@@ -258,15 +260,19 @@ export class Migration {
         return false
       }
     })
-    const { missing } = (await (await this.call('api/import/media', { method: 'POST', body: JSON.stringify({ keys: valid }), headers: { 'content-type': 'application/json' } })).json()) as { missing: string[] }
-    this.state = { ...this.state, phase: 'media', done: 0, total: missing.length }
-    for (const key of missing) {
-      const file = await media.get(key)
-      if (file) {
-        const data = new Uint8Array(await new Response(file.body).arrayBuffer())
-        await this.call(`api/import/media/${key}`, { method: 'PUT', body: data, headers: { 'content-type': 'application/octet-stream' } })
+    this.state = { ...this.state, phase: 'media', done: 0, total: valid.length }
+    // A slice at a time: the other server keeps only so many files waiting to be sent.
+    for (let i = 0; i < valid.length; i += MEDIA_QUESTION_KEYS) {
+      const keys = valid.slice(i, i + MEDIA_QUESTION_KEYS)
+      const { missing } = (await (await this.call('api/import/media', { method: 'POST', body: JSON.stringify({ keys }), headers: { 'content-type': 'application/json' } })).json()) as { missing: string[] }
+      for (const key of missing) {
+        const file = await media.get(key)
+        if (file) {
+          const data = new Uint8Array(await new Response(file.body).arrayBuffer())
+          await this.call(`api/import/media/${key}`, { method: 'PUT', body: data, headers: { 'content-type': 'application/octet-stream' } })
+        }
       }
-      this.state = { ...this.state, done: this.state.done + 1 }
+      this.state = { ...this.state, done: this.state.done + keys.length }
     }
   }
 }
