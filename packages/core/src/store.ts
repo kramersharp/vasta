@@ -428,8 +428,7 @@ export class Store {
     if (madeFor !== undefined && madeFor !== spaceId) throw new WriteRefused('this id belongs to another space')
     let next = clock
     if (!next) {
-      for (const hlc of Object.values(before?.clock ?? {})) this.clock.observe(hlc)
-      next = stampChanges(before && recordFields(table, before.record), recordFields(table, after), before?.clock ?? {}, this.clock.tick())
+      next = stampChanges(before && recordFields(table, before.record), recordFields(table, after), before?.clock ?? {}, this.clock.tickAfter(Object.values(before?.clock ?? {})))
     }
     this.stamped(table, after.id, spaceId, before?.clock ?? {}, next)
     return { rev: this.nextRev(spaceId), clock: JSON.stringify(next) }

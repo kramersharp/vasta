@@ -374,6 +374,23 @@ describe('sync', () => {
     expect(a.get('objects', elsewhere.id)?.title).toBe('Private')
   })
 
+  it('keeps an accepted change far ahead to its own row, not the server clock', async () => {
+    const { store, user, a, page } = setup()
+    const note = await createPage(user.request, page, 'Note')
+    const other = await createPage(user.request, builtinTypeId('shared', 'page'), 'Elsewhere')
+    const ahead = formatHlc(Date.now() + 23 * 3_600_000, 0, 'phone')
+    a.outbox = [{ table: 'objects', id: note.id, fields: { title: { value: 'From the future', hlc: ahead } } }]
+    expect((await a.push()).changes.map((c) => c.error)).toEqual([undefined])
+    // Other rows are stamped at the server's time.
+    await user.request(`/api/objects/${other.id}`, json({ ...other, title: 'Renamed' }, 'PUT'))
+    expect(hlcTime(store.syncRow('objects', other.id)!.clock.title!)).toBeLessThan(Date.now() + 60_000)
+    expect(hlcTime(store.clock.tick())).toBeLessThan(Date.now() + 60_000)
+    // The row itself still orders a later write after the change it took.
+    await user.request(`/api/objects/${note.id}`, json({ ...note, title: 'Now' }, 'PUT'))
+    expect(store.getObject(note.id)!.title).toBe('Now')
+    expect(store.syncRow('objects', note.id)!.clock.title! > ahead).toBe(true)
+  })
+
   it('refuses ids made for another space, and brings back only daily notes purged from the same space', async () => {
     const { store, a } = setup()
     const at = new Date().toISOString()

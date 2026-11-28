@@ -61,6 +61,14 @@ describe('hybrid logical clock', () => {
     expect(() => clock.check('garbage', T)).toThrow(ClockDriftError)
   })
 
+  it('stamps a write after the row it changes, without moving the clock for other rows', () => {
+    const clock = new HybridClock('server')
+    const far = formatHlc(T + 20 * 3_600_000, 4, 'phone')
+    expect(clock.tickAfter([far, 'garbage'], T)).toBe(formatHlc(T + 20 * 3_600_000, 5, 'server'))
+    expect(parseHlc(clock.tick(T))).toMatchObject({ time: T })
+    expect(parseHlc(clock.tickAfter([formatHlc(T - 1000, 0, 'phone')], T + 1))).toMatchObject({ time: T + 1, counter: 0 })
+  })
+
   it('observes stored HLCs without a drift check', () => {
     const clock = new HybridClock('a')
     const stored = formatHlc(T + 2 * MAX_CLOCK_DRIFT_MS, 7, 'b')

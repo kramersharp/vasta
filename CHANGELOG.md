@@ -13,8 +13,8 @@ GitHub release page.
 - **Import takes only the files its notes use.** The server accepts a file sent to an import only
   when that import asked for it, and keeps a bounded list of the files it waits for. Media keys keep
   extensions of up to 16 characters.
-- **Sync keeps refused changes out of the server's clock.** A change the server refuses no longer
-  moves its clock forward.
+- **Sync keeps devices' clocks to the rows they change.** A pushed change, accepted or refused, no
+  longer moves the server's clock forward for other rows.
 - **Space invites follow their maker's role.** An invite into a space opens only while the account
   that made it is still an owner of the space, and goes away when they stop being one.
 
