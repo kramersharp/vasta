@@ -4,7 +4,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { z } from 'zod'
-import { COLOR_NAMES } from '@vasta/core'
+import { COLOR_NAMES, WriteRefused } from '@vasta/core'
 import { AGENT_PROPERTY_KINDS, AgentError, type AgentReminderInput, type AgentTools } from './agent.ts'
 import { NAG_CHANNELS } from './insistent.ts'
 import { ICON_HELP } from './icons.ts'
@@ -32,7 +32,8 @@ when writing objects of that type. create_type and update_type make and change t
 (every object must have them): a write without them is refused with what is missing. Start a session with
 recall: the user's instructions for agents, the objects they marked as agent context, and what
 matches a topic. Objects are never deleted for good: trash_object moves one to the trash, where
-the user can restore it. What an agent writes is recorded as made through its token
+the user can restore it. A space list_spaces marks viewOnly is one the user only views: read it and
+comment on it with add_comment, and change nothing else there (the server refuses it). What an agent writes is recorded as made through its token
 (createdVia, updatedVia: query "createdVia is-not-empty" finds what agents wrote).`
 
 const REMINDER_INSTRUCTIONS = `Reminders ask until answered, in a style: a desktop pop-up, the whole screen, notifications, or
@@ -56,7 +57,8 @@ async function run(work: () => unknown): Promise<Result> {
     const value = await work()
     return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] }
   } catch (error) {
-    if (error instanceof AgentError) return { content: [{ type: 'text', text: error.message }], isError: true }
+    // WriteRefused: the store's last word on a write the tool let through (a viewer's edit).
+    if (error instanceof AgentError || error instanceof WriteRefused) return { content: [{ type: 'text', text: error.message }], isError: true }
     throw error
   }
 }

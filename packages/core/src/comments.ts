@@ -12,8 +12,11 @@ export const MAX_COMMENT_LENGTH = 20_000
 
 export class CommentError extends Error {}
 
-/** A write the server's store does not take (another member's comment); nothing of it is written. */
+/** A write the server's store does not take (another member's comment, a viewer's edit); nothing of it is written. */
 export class WriteRefused extends Error {}
+
+/** Why a viewer's write is refused. */
+export const VIEW_ONLY_REFUSAL = 'you can view this space but not change it (viewers may only comment)'
 
 export interface CommentEntry extends Comment {
   id: Id

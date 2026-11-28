@@ -21,7 +21,10 @@ import {
   flowMetrics,
   statusProperty,
   CommentError,
+  VIEW_ONLY_REFUSAL,
   WriteRefused,
+  canEditSpace,
+  SPACE_ROLES,
   NutritionError,
   QuoteError,
   SOURCE_PROPERTY_ID,
@@ -153,6 +156,21 @@ async function readUpload(c: Context) {
   }
 }
 
+const roleOf = (value: unknown): SpaceRole | undefined => (SPACE_ROLES.includes(value as SpaceRole) ? (value as SpaceRole) : undefined)
+
+/**
+ * What a viewer may send to a space's routes besides reads (docs/accounts.md#roles): queries
+ * (a read sent as POST), opening a daily note (making a missing one is refused by the store), a
+ * save of an object (the store takes it only when nothing but the viewer's comments changed) and
+ * leaving the space (the route lets only owners remove someone else). Paths are below /api.
+ */
+const VIEWER_WRITES: [method: string, path: RegExp][] = [
+  ['POST', /^\/spaces\/[^/]+\/query$/],
+  ['POST', /^\/spaces\/[^/]+\/daily-notes\/[^/]+$/],
+  ['PUT', /^\/objects\/[^/]+$/],
+  ['DELETE', /^\/spaces\/[^/]+\/members\/[^/]+$/],
+]
+
 /** Version of the tools the MCP endpoint offers (docs/agents.md). */
 const MCP_VERSION = '1.0.0'
 
@@ -275,7 +293,7 @@ export function createApp({ store, media, now = () => new Date().toISOString(), 
   })
   authApi.post('/invites', appAuth, async (c) => {
     const body = await c.req.json<{ spaceId?: unknown; role?: unknown }>().catch(() => ({}) as { spaceId?: unknown; role?: unknown })
-    const role = body.role === 'owner' ? 'owner' : 'editor'
+    const role = roleOf(body.role) ?? 'editor'
     try {
       return c.json(users.createInvite(c.get('auth').user.id, { ...(typeof body.spaceId === 'string' && body.spaceId ? { spaceId: body.spaceId, role } : {}) }), 201)
     } catch (error) {
@@ -296,7 +314,7 @@ export function createApp({ store, media, now = () => new Date().toISOString(), 
     const invite = users.invite(c.req.query('code') ?? '')
     if (!invite) return c.json({ error: 'this invite is not valid any more; ask for a new one' }, 404)
     const space = invite.spaceId ? store.getSpace(invite.spaceId) : undefined
-    return c.json({ expiresAt: invite.expiresAt, invitedBy: store.getUser(invite.createdBy)?.name ?? '', ...(space ? { spaceName: space.name } : {}) })
+    return c.json({ expiresAt: invite.expiresAt, invitedBy: store.getUser(invite.createdBy)?.name ?? '', ...(space ? { spaceName: space.name, role: invite.role ?? 'editor' } : {}) })
   })
   authApi.post('/join', async (c) => {
     if (!fromApp(c)) return c.json({ error: `send the ${CLIENT_HEADER}: ${CLIENT_VALUE} header` }, 403)
@@ -666,9 +684,21 @@ export function createApp({ store, media, now = () => new Date().toISOString(), 
     ['/objects', (id) => store.objectSpaceId(id)],
     ['/calendar-sources', (id) => store.getCalendarSource(id)?.spaceId],
   ]
+  // Viewers only read (and comment). The store refuses every other write of theirs, whatever the
+  // route (Store.writeAccess); this answers those routes early, before one fetches a page or
+  // stores a file. Deny by default: only the requests in VIEWER_WRITES pass.
+  const viewOnly = (lookup: (id: string) => Id | undefined) =>
+    createMiddleware<Env>(async (c, next) => {
+      if (SAFE_METHODS.has(c.req.method)) return next()
+      const spaceId = lookup(c.req.param('id') ?? '')
+      if (spaceId === undefined || canEditSpace(store.memberRole(spaceId, userOf(c).id))) return next()
+      const path = c.req.path.replace(/^\/api/, '')
+      if (VIEWER_WRITES.some(([method, pattern]) => method === c.req.method && pattern.test(path))) return next()
+      return c.json({ error: VIEW_ONLY_REFUSAL }, 403)
+    })
   for (const [base, lookup] of guarded) {
-    api.use(`${base}/:id`, guard(lookup))
-    api.use(`${base}/:id/*`, guard(lookup))
+    api.use(`${base}/:id`, guard(lookup), viewOnly(lookup))
+    api.use(`${base}/:id/*`, guard(lookup), viewOnly(lookup))
   }
 
   // Notes moved here from another server (transfer.ts): rows into spaces the caller makes or owns,
@@ -763,7 +793,8 @@ export function createApp({ store, media, now = () => new Date().toISOString(), 
     })
   }
 
-  api.get('/spaces', (c) => c.json(users.spacesOf(userOf(c))))
+  /** The caller's spaces, each with their role in it (`role`; the app hides editing for viewers). */
+  api.get('/spaces', (c) => c.json(users.spacesOf(userOf(c)).map((space) => ({ ...space, role: store.memberRole(space.id, userOf(c).id) }))))
 
   /** A new space with the built-in types, owned by the caller. */
   api.post('/spaces', async (c) => {
@@ -815,7 +846,6 @@ export function createApp({ store, media, now = () => new Date().toISOString(), 
       return c.json(store.getSpace(space.id))
     })
   )
-  const roleOf = (value: unknown): SpaceRole | undefined => (value === 'owner' || value === 'editor' ? value : undefined)
 
   api.get('/spaces/:id/members', (c) => c.json(memberList(c.req.param('id'))))
 
@@ -831,7 +861,7 @@ export function createApp({ store, media, now = () => new Date().toISOString(), 
     accountChange(c, async () => {
       const body = await c.req.json<{ role?: string }>().catch(() => ({}) as { role?: string })
       const role = roleOf(body.role)
-      if (!role) return c.json({ error: 'role is owner or editor' }, 400)
+      if (!role) return c.json({ error: `role is ${SPACE_ROLES.join(', ')}` }, 400)
       users.setRole(c.req.param('id'), c.req.param('userId'), role)
       return c.json(memberList(c.req.param('id')))
     })

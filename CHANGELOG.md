@@ -6,6 +6,14 @@ GitHub release page.
 
 ## Unreleased
 
+### Added
+
+- **Viewer role for shared spaces.** Owners can add members, or invite people with a link, as
+  **viewers**: they read everything in the space and can comment, but cannot change, create or
+  delete anything. The server enforces it on every path (the app, offline devices syncing, API
+  and capture tokens, Telegram, agents over MCP), and the app shows **View only** and hides
+  editing. Change a member's role in Settings › Space, or `pnpm vasta space share … --role viewer`.
+
 ## 0.14.0 (2026-11-24)
 
 ### Added

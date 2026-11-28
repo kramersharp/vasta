@@ -114,8 +114,17 @@ export interface Person {
   name: string
 }
 
-/** Owners can share the space with others (and later delete it); editors can change everything in it. */
-export type SpaceRole = 'owner' | 'editor'
+/**
+ * Owners can share the space with others (and later delete it); editors can change everything in
+ * it; viewers read everything and may only add, change and delete their own comments (the server's
+ * store refuses any other write of theirs: Store.writeAccess).
+ */
+export type SpaceRole = 'owner' | 'editor' | 'viewer'
+
+export const SPACE_ROLES: readonly SpaceRole[] = ['owner', 'editor', 'viewer']
+
+/** Whether a role may change a space's contents (not only comment on them). */
+export const canEditSpace = (role: SpaceRole | undefined): boolean => role === 'owner' || role === 'editor'
 
 export interface SpaceMember {
   spaceId: Id

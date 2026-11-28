@@ -29,7 +29,7 @@ import { kindIcon } from '../lib/properties.ts'
 import { groupOptions, queryContext } from '../lib/query.ts'
 import { keysOf } from '../lib/shortcuts.ts'
 import { meId, sharedSpace } from '../lib/people.ts'
-import { primeSummaries, replaceType, typesById, unsavedTypes } from '../lib/state.ts'
+import { primeSummaries, replaceType, typesById, unsavedTypes, viewOnly } from '../lib/state.ts'
 import { createFromTemplate, currentTemplates, loadTemplates, newTemplate, templatesOf } from '../lib/templates.ts'
 import { copyObjectLink, openObject } from '../lib/open.ts'
 import { METRICS_VIEW, resolveView, viewItem } from '../lib/view-pins.ts'
@@ -494,7 +494,7 @@ async function newMenu(event: MouseEvent) {
       <button ref="menuAnchor" class="ml-auto rounded-lg p-2 text-ink-soft hover:bg-hover hover:text-ink" :title="t('object.more')" @click="menuOpen = !menuOpen">
         <AppIcon fallback="ph:dots-three" :size="18" />
       </button>
-      <div class="flex shrink-0 items-stretch rounded-lg bg-ink text-sm font-medium text-surface" data-new-split>
+      <div v-if="!viewOnly" class="flex shrink-0 items-stretch rounded-lg bg-ink text-sm font-medium text-surface" data-new-split>
         <button class="flex items-center gap-1.5 rounded-l-lg px-3 py-1.5 hover:opacity-90" :title="defaultTemplate ? t('views.newTypeFromTemplate', { type: typeName(type), template: defaultTemplate.template!.name }) : t('nav.newOfType', { type: typeName(type) })" @click="createNew">
           <AppIcon fallback="ph:plus" /> <span class="max-sm:hidden">{{ t('nav.newOfType', { type: typeName(type) }) }}</span>
         </button>

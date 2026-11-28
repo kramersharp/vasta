@@ -28,7 +28,7 @@ import { logOut, session } from '../lib/session.ts'
 import { isLocalServer, trafficLights } from '../lib/platform.ts'
 import { keysOf, toggleSidebar } from '../lib/shortcuts.ts'
 import { THEME_ICONS, cycleTheme, theme, type Theme } from '../lib/theme.ts'
-import { lastError, loadWorkspace, primeSummaries, summaryOf, systemType, typesById, ui, workspace } from '../lib/state.ts'
+import { lastError, loadWorkspace, primeSummaries, summaryOf, systemType, typesById, ui, viewOnly, workspace } from '../lib/state.ts'
 import { objectColor } from '../lib/tags.ts'
 import AppIcon from './AppIcon.vue'
 import NotificationBell from './NotificationBell.vue'
@@ -391,7 +391,17 @@ async function pickType(type: ObjectType) {
     </div>
 
     <div class="flex gap-1.5 px-2 pb-2">
+      <!-- A space the user only views: nothing to make here, only to read (and comment). -->
+      <span
+        v-if="viewOnly"
+        class="flex flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-ink-soft ring-1 ring-line max-md:py-2"
+        :title="t('space.viewOnlyTitle')"
+        data-view-only
+      >
+        <AppIcon fallback="ph:eye" :size="14" /> {{ t('space.viewOnly') }}
+      </span>
       <button
+        v-else
         ref="newButton"
         class="flex flex-1 items-center gap-2 rounded-lg bg-surface px-2.5 py-1.5 text-sm font-medium shadow-sm ring-1 ring-line hover:bg-raised max-md:py-2"
         @click="newOpen = !newOpen"

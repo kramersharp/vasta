@@ -40,7 +40,7 @@ Code and Codex).
 | Tool | What it does |
 | --- | --- |
 | `recall` | Get one's bearings in a space in one call: the user's instructions for agents, the objects marked as agent context (properties and text), and with `topic`, the objects that match it |
-| `list_spaces` | The user's spaces; the default (capture) space is marked, and those read-only for agents; each with its instructions for agents |
+| `list_spaces` | The user's spaces; the default (capture) space is marked, and those read-only for agents (`readOnly`), or that the user only views (`viewOnly`: agents read and `add_comment` there, nothing else; [accounts.md](accounts.md#roles)); each with its instructions for agents |
 | `add_comment` | A comment on an object, as the user (@username mentions a member) |
 | `list_types` | A space's types with the user's description of each, its rules, its properties, select options and object counts |
 | `create_type` | A new type in a space: `name`, `plural`, `description` (how its objects are written, which agents follow), `icon`, `color`, `rules` (`cover`, `tags`) and `properties` to add, each described in words: `name`, `kind` (`text`, `rich-text`, `number`, `checkbox`, `url`, `date`, `select` with `options`, `person`, `relation` with `to`, type names), `required`, `multiple`, `withTime`. A name the space already has is refused |

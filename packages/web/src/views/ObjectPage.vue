@@ -44,7 +44,7 @@ import { colorSource, tagAncestors, tagColor } from '../lib/tags.ts'
 import { displayTitle, formatDate, formatRelative } from '../lib/format.ts'
 import { propName, t, tc, typeName, typePluralName } from '../lib/i18n.ts'
 import { PROPERTY_KINDS, formulaValue, kindIcon, newPropertyDef } from '../lib/properties.ts'
-import { lastError, loadWorkspace, primeFromObject, replaceType, systemType, typesById, workspace } from '../lib/state.ts'
+import { lastError, loadWorkspace, primeFromObject, replaceType, systemType, typesById, viewOnly, workspace } from '../lib/state.ts'
 import { personName, sharedSpace } from '../lib/people.ts'
 import { openMenuAt, promptDialog, type MenuItem } from '../lib/overlays.ts'
 import { clearOtherDefaults, deleteTemplate, loadTemplates, previewTemplate, rememberTemplate, saveAsTemplate, templateFill, templatesOf } from '../lib/templates.ts'
@@ -278,6 +278,8 @@ const stopListening = onChange((event) => {
 })
 
 function changed() {
+  // A space the user only views: its fields do not edit, and nothing is saved (comments save apart).
+  if (viewOnly.value) return
   status.value = 'unsaved'
   clearTimeout(timer)
   timer = setTimeout(save, 500)
@@ -769,6 +771,7 @@ async function startFrom(template: ObjectRecord) {
         </RouterLink>
         <input
           v-model="object.title"
+          :readonly="viewOnly"
           class="min-w-0 flex-1 truncate rounded-md bg-transparent px-1.5 py-1 text-base font-semibold outline-none placeholder:text-ink-faint/60 hover:bg-hover focus:bg-hover"
           :placeholder="titlePlaceholder"
           :aria-label="t('object.titleLabel')"
@@ -840,7 +843,7 @@ async function startFrom(template: ObjectRecord) {
           <button class="rounded-md p-1 hover:bg-hover hover:text-ink" :title="t('object.nextDay')" @click="stepDay(1)"><AppIcon fallback="ph:caret-right" :size="14" /></button>
         </div>
         <!-- Icon and cover: on hover, so an object without them shows nothing there (always on touch). -->
-        <div v-if="!object.deletedAt" class="flex items-center gap-0.5 text-xs text-ink-faint opacity-0 transition-opacity group-hover/header:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+        <div v-if="!object.deletedAt && !viewOnly" class="flex items-center gap-0.5 text-xs text-ink-faint opacity-0 transition-opacity group-hover/header:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
           <button v-if="!object.icon" ref="iconAnchor" class="flex items-center gap-1 rounded-md px-1.5 py-1 hover:bg-hover hover:text-ink" @click="iconOpen = !iconOpen">
             <AppIcon fallback="ph:smiley" :size="14" /> <span class="max-sm:hidden">{{ t('object.icon') }}</span>
           </button>
@@ -860,10 +863,10 @@ async function startFrom(template: ObjectRecord) {
             <button v-if="!object.deletedAt" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" @click="copyObjectLink(object.id), (menuOpen = false)">
               <AppIcon fallback="ph:link" /> {{ t('nav.copyLink') }}
             </button>
-            <button v-if="!object.deletedAt && !info" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" @click="saveTemplateFrom">
+            <button v-if="!object.deletedAt && !info && !viewOnly" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" @click="saveTemplateFrom">
               <AppIcon fallback="ph:copy-simple" /> {{ t('object.saveAsTemplate') }}
             </button>
-            <button v-if="!object.deletedAt && !info" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" @click="pinFrom">
+            <button v-if="!object.deletedAt && !info && !viewOnly" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" @click="pinFrom">
               <AppIcon fallback="ph:push-pin" /> {{ isInSidebar(object.id) ? t('actions.pinnedInSidebar') : t('actions.pinToSidebar') }}
               <AppIcon fallback="ph:caret-right" :size="12" class="ml-auto text-ink-faint" />
             </button>
@@ -871,14 +874,15 @@ async function startFrom(template: ObjectRecord) {
               <AppIcon fallback="ph:bell-ringing" /> {{ reminderRule ? t('object.reminder') : t('object.remindMe') }}
               <AppIcon v-if="reminderRule" fallback="ph:check" :size="13" class="ml-auto text-accent" />
             </button>
-            <button v-if="!object.deletedAt && !info" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" :title="t('object.agentContextTitle')" @click="toggleAgentContext">
+            <button v-if="!object.deletedAt && !info && !viewOnly" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" :title="t('object.agentContextTitle')" @click="toggleAgentContext">
               <AppIcon fallback="ph:robot" /> {{ t('object.agentContext') }}
               <AppIcon v-if="agentContext" fallback="ph:check" :size="13" class="ml-auto text-accent" />
             </button>
-            <button v-if="!object.deletedAt" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" @click="coverMenuFrom">
+            <button v-if="!object.deletedAt && !viewOnly" class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" @click="coverMenuFrom">
               <AppIcon fallback="ph:image" /> {{ coverUploading ? t('object.coverUploadingFull') : object.coverUrl ? t('object.coverChangeMenu') : t('object.coverAddMenu') }}
             </button>
-            <template v-if="object.deletedAt">
+            <template v-if="viewOnly" />
+            <template v-else-if="object.deletedAt">
               <button class="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-ink hover:bg-hover" @click="restore">
                 <AppIcon fallback="ph:arrow-counter-clockwise" /> {{ t('common.restore') }}
               </button>
@@ -900,6 +904,7 @@ async function startFrom(template: ObjectRecord) {
         v-if="info?.kind !== 'snippet' && !boardLayout"
         ref="titleInput"
         v-model="object.title"
+        :readonly="viewOnly"
         data-large-text
         rows="1"
         class="mt-2 w-full resize-none overflow-hidden bg-transparent text-[1.8rem] font-bold md:text-[2.1rem] leading-tight tracking-tight outline-none placeholder:text-ink-faint/60"
@@ -917,6 +922,8 @@ async function startFrom(template: ObjectRecord) {
         </template>
       </div>
 
+      <!-- Disabled as a whole for a viewer: the tags and properties show, nothing in them edits. -->
+      <fieldset :disabled="viewOnly" class="contents">
       <div v-if="info?.kind !== 'snippet'" class="mt-2 flex flex-wrap items-center gap-1.5">
         <AppIcon fallback="ph:tag" class="text-ink-faint" />
         <ObjectChip v-for="id in object.tagIds" :key="id" :id="id" tag removable @remove="removeTag(id)" />
@@ -1040,6 +1047,7 @@ async function startFrom(template: ObjectRecord) {
           </button>
         </PopoverMenu>
       </div>
+      </fieldset>
 
       </template>
 
@@ -1072,7 +1080,7 @@ async function startFrom(template: ObjectRecord) {
           :style="!boardFull && !boardLayout && boardHeight ? { height: `${boardHeight}px` } : undefined"
           @keydown.esc="!$event.defaultPrevented && (boardFull = false)"
         >
-          <WhiteboardCanvas v-if="board" :doc="board.doc" :board-id="object.id" :title="object.title" :readonly="!!object.deletedAt" />
+          <WhiteboardCanvas v-if="board" :doc="board.doc" :board-id="object.id" :title="object.title" :readonly="!!object.deletedAt || viewOnly" />
           <div v-else class="grid h-full place-items-center text-sm text-ink-faint">{{ boardFailed ? t('object.boardNeedsConnection') : t('object.boardOpening') }}</div>
           <button
             class="absolute right-3 top-3 grid h-8 w-8 place-items-center rounded-lg border border-line bg-surface text-ink-soft shadow-sm hover:bg-hover hover:text-ink"
@@ -1097,6 +1105,7 @@ async function startFrom(template: ObjectRecord) {
           :reveal="block"
           :template="!!info"
           :cursor="cursorTarget"
+          :readonly="viewOnly"
           @change="setContent(field.id, $event)"
         />
       </div>

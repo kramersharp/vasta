@@ -24,6 +24,7 @@ import {
   builtinTypeId,
   writeDailyText,
   CommentError,
+  canEditSpace,
   addComment,
   commentsOf,
   evaluateFormula,
@@ -344,9 +345,14 @@ export class AgentTools {
     return space
   }
 
-  /** Refuse a change in a space that is read-only for agents. */
-  private writable(spaceId: Id) {
+  /**
+   * Refuse a change in a space that is read-only for agents, or that the user only views (viewers
+   * may still comment: `comment`). The store refuses a viewer's writes too; this says so first.
+   */
+  private writable(spaceId: Id, comment = false) {
     const space = this.store.getSpace(spaceId)
+    const role = this.store.memberRole(spaceId, this.options.user.id)
+    if (!canEditSpace(role) && !(comment && role === 'viewer')) throw new AgentError(`you can only view the space "${space?.name ?? spaceId}" (your role there is viewer${comment ? '' : '; viewers may only comment'}); nothing was changed`)
     if (space?.agents?.readOnly) throw new AgentError(`the space "${space.name}" is read-only for agents (the user set it so in Settings › Agents); nothing was changed`)
   }
 
@@ -379,11 +385,11 @@ export class AgentTools {
     return type
   }
 
-  /** An object the user can reach (not in the trash) and agents may see; `write`: and change. */
-  private object(id: Id, write = false): ObjectRecord {
+  /** An object the user can reach (not in the trash) and agents may see; `write`: and change (`comment`: comment on). */
+  private object(id: Id, write: boolean | 'comment' = false): ObjectRecord {
     const object = this.store.getObject(id)
     if (!object || object.deletedAt || !this.options.accounts.canUse(this.options.user.id, object.spaceId) || !this.visible(object)) throw new AgentError(`no object ${id}`)
-    if (write) this.writable(object.spaceId)
+    if (write) this.writable(object.spaceId, write === 'comment')
     return object
   }
 
@@ -423,7 +429,8 @@ export class AgentTools {
       id: s.id,
       name: s.name,
       ...(s.id === fallback ? { default: true } : {}),
-      ...(s.agents?.readOnly ? { readOnly: true } : {}),
+      ...(s.agents?.readOnly || !this.options.accounts.canEdit(this.options.user.id, s.id) ? { readOnly: true } : {}),
+      ...(this.options.accounts.canEdit(this.options.user.id, s.id) ? {} : { viewOnly: true }),
       ...(s.agents?.instructions ? { instructions: s.agents.instructions } : {}),
     }))
   }
@@ -1160,7 +1167,7 @@ export class AgentTools {
    */
   /** A comment on an object, as the user (@username mentions a member). */
   addComment(input: { id: Id; text: string }) {
-    const existing = this.object(input.id, true)
+    const existing = this.object(input.id, 'comment')
     const object: ObjectRecord = { ...existing, props: { ...existing.props }, updatedAt: this.options.now() }
     try {
       addComment(object, this.options.user.id, input.text, this.options.now())

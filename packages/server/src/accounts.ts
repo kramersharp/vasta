@@ -1,7 +1,7 @@
 // Accounts: users, their passwords, browser sessions and bearer tokens, and which spaces they can
 // use. Spaces are the unit of access; see docs/accounts.md.
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual, type ScryptOptions } from 'node:crypto'
-import { builtinTypeId, createBuiltinTypes, isValidTimeZone, type ApiToken, type Id, type InboxPreferences, type Invite, type IsoDateTime, type Space, type SpaceRole, type TokenScope, type User } from '@vasta/core'
+import { builtinTypeId, canEditSpace, createBuiltinTypes, isValidTimeZone, type ApiToken, type Id, type InboxPreferences, type Invite, type IsoDateTime, type Space, type SpaceRole, type TokenScope, type User } from '@vasta/core'
 import type { NodeStore } from '@vasta/core/node'
 import type { CaptureService } from './capture.ts'
 import { trashCutoff } from './trash.ts'
@@ -276,8 +276,9 @@ export class AccountService {
     const space: Space = { id, name: name.trim() || 'Space', sidebar: [{ id: randomUUID(), name: 'Pinned', items: pinned }], createdAt: at }
     this.store.transaction(() => {
       this.store.putSpace(space)
-      for (const type of createBuiltinTypes(space.id, at)) this.store.putType(type)
+      // The owner first: the store only takes a member's writes into an existing space.
       this.share(space.id, ownerId, 'owner')
+      for (const type of createBuiltinTypes(space.id, at)) this.store.putType(type)
     })
     return space
   }
@@ -318,7 +319,12 @@ export class AccountService {
     return !!spaceId && this.store.memberRole(spaceId, userId) !== undefined
   }
 
-  /** Owners manage who is in a space; editors change everything else. */
+  /** Whether the user may change the space's contents: its owners and editors, not its viewers. */
+  canEdit(userId: Id, spaceId: Id | undefined): boolean {
+    return !!spaceId && canEditSpace(this.store.memberRole(spaceId, userId))
+  }
+
+  /** Owners manage who is in a space; editors change everything else; viewers read and comment. */
   isOwner(userId: Id, spaceId: Id): boolean {
     return this.store.memberRole(spaceId, userId) === 'owner'
   }
@@ -340,6 +346,7 @@ export class AccountService {
     if (changes.captureSpaceId === null || changes.captureSpaceId === '') delete next.captureSpaceId
     else if (changes.captureSpaceId !== undefined) {
       if (!this.canUse(userId, changes.captureSpaceId)) throw new AccountError('the capture space must be one of your spaces')
+      if (!this.canEdit(userId, changes.captureSpaceId)) throw new AccountError('you can only view that space, so nothing can be captured into it')
       next.captureSpaceId = changes.captureSpaceId
     }
     if (changes.inbox !== undefined) {
@@ -530,10 +537,10 @@ export class AccountService {
     return { user, scope: token.scope, tokenName: token.name }
   }
 
-  /** The space a user's captures go to when a channel names none. */
+  /** The space a user's captures go to when a channel names none: one they can change, not only view. */
   captureSpaceId(user: User): Id | undefined {
-    for (const id of [user.captureSpaceId, this.defaultCaptureSpaceId]) if (this.canUse(user.id, id)) return id
-    return this.store.listUserSpaces(user.id)[0]?.id
+    for (const id of [user.captureSpaceId, this.defaultCaptureSpaceId]) if (this.canEdit(user.id, id)) return id
+    return this.store.listUserSpaces(user.id).find((s) => this.canEdit(user.id, s.id))?.id
   }
 
   /** The capture service as this user: only their spaces, their time zone. */
@@ -543,7 +550,8 @@ export class AccountService {
     return this.capture.scoped({
       ...(defaultSpaceId ? { defaultSpaceId } : {}),
       ...(user.timeZone ? { timeZone: user.timeZone } : {}),
-      allowSpace: (spaceId) => this.canUse(user.id, spaceId),
+      // Captures write: a space the user only views is not one to capture into.
+      allowSpace: (spaceId) => this.canEdit(user.id, spaceId),
       actor: user.id,
     })
   }

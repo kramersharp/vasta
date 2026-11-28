@@ -314,7 +314,7 @@ export const authApi = {
   /** The first account on a server that has none, with the setup code from the server's log. */
   setup: (data: { code: string; username: string; name: string; password: string; timeZone: string }) => request<User>('POST', '/api/auth/setup', data),
   /** What an invite link is (without logging in); fails when it is not valid any more. */
-  invite: (code: string) => request<{ expiresAt: string; invitedBy: string; spaceName?: string }>('GET', `/api/auth/invite?code=${encodeURIComponent(code)}`),
+  invite: (code: string) => request<{ expiresAt: string; invitedBy: string; spaceName?: string; role?: SpaceRole }>('GET', `/api/auth/invite?code=${encodeURIComponent(code)}`),
   /** Make an account with an invite and log into it. */
   join: (data: { code: string; username: string; name: string; password: string; timeZone: string }) => request<User>('POST', '/api/auth/join', data),
   /** The server's accounts and open invites, for its first account; others learn who that is. */
@@ -431,7 +431,8 @@ export interface InboxItem {
 }
 
 const http = {
-  spaces: () => request<Space[]>('GET', '/api/spaces'),
+  /** The user's spaces; the server's answer says the user's role in each (the replica's does not). */
+  spaces: () => request<(Space & { role?: SpaceRole })[]>('GET', '/api/spaces'),
   space: (id: Id) => request<SpaceBundle>('GET', `/api/spaces/${id}`),
   search: (spaceId: Id, q: string, limit = 30) =>
     request<ObjectSummary[]>('GET', `/api/spaces/${spaceId}/search?q=${encodeURIComponent(q)}&limit=${limit}`),

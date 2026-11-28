@@ -7,14 +7,43 @@ A space can have one member (a private space) or several (a shared one, e.g. "Ho
 | Table | What it holds |
 |-------|---------------|
 | `users` | username (unique, case-insensitive), display name, scrypt password hash, optional time zone, capture space and Telegram user id |
-| `space_members` | `(space, user, role)`; role `owner` or `editor` |
+| `space_members` | `(space, user, role)`; role `owner`, `editor` or `viewer` |
 | `sessions` | browser logins (SHA-256 of the cookie secret, user agent, created, last seen, expiry) |
 | `login_failures` | failed logins per username, for the throttle |
 | `api_tokens` | bearer tokens for capture channels and scripts (SHA-256 of the secret, scope) |
 
-Roles: both can change everything in the space, including its name and icon. Only owners add and
-remove members or change roles (the server answers `403` to editors); anyone may leave a space,
-and a space always keeps at least one owner. Owners can delete a space (see below).
+### Roles
+
+- **Owner** and **editor** can change everything in the space, including its name and icon. Only
+  owners add and remove members or change roles (the server answers `403` to editors); owners can
+  delete a space (see below).
+- **Viewer** reads everything in the space (objects, types and views, calendars, the trash,
+  activity, comments) and **may comment**: add, edit and delete their own comments, nothing else.
+  They cannot create, change, trash or restore objects, change types, views, the sidebar or the
+  space's settings, capture into it, upload files, subscribe calendars or manage members. The app
+  shows **View only** in the sidebar and hides editing; the server refuses it whatever the client.
+
+Anyone may leave a space, and a space always keeps at least one owner.
+
+How viewers are held to reading, on the server (deny by default):
+
+- **The store** (`Store.writeAccess`, answered by `NodeStore` from `space_members`) checks every
+  write a user makes before anything of it is written: owners and editors write, viewers only
+  writes that change nothing but comments on an existing object (no other field, no rich text),
+  anyone else nothing. It covers every path that writes as the request's user: REST routes, sync
+  pushes (a refused change is answered with its reason and the others still apply), Yjs text
+  updates, the MCP, captures and Telegram, templates, the trash. Writes nobody made (purges,
+  calendar syncs, imports, which need an owner) are the server's own.
+- **The HTTP routes** of a space (`/spaces/:id/…`, `/types/:id/…`, `/objects/:id/…`,
+  `/calendar-sources/:id/…`) answer a viewer's changes with `403` before they fetch a page or store
+  a file; only queries, opening an existing daily note, saving an object (for comments) and leaving
+  pass on to the store.
+- **Tokens** act as their user, so a viewer's `api` tokens are read-only in those spaces, and
+  captures (capture tokens, Telegram, the capture space) only go to spaces the user can edit.
+- **Agents** (MCP) see such spaces as `viewOnly` in `list_spaces`; their writes there are refused
+  with a message, except `add_comment`.
+
+A role this version does not know (written by hand, or by a newer server) can only read.
 
 ## In the app: Settings
 
@@ -25,7 +54,7 @@ The space name at the top of the sidebar opens a menu to switch spaces, create o
   password.
 - **Space**: rename it, change its icon, create a new space; **members** with their roles. Owners
   add someone by their exact username (there is no user search, so accounts are not listed to
-  others), change roles and remove members; everyone can leave.
+  others) as owner, editor or viewer, change roles and remove members; everyone can leave.
 - **Capture tokens**: list (name, scope, last used), create (the secret is shown once, next to the
   server address to paste into the browser extension or a Shortcut), revoke.
   A collapsible **Use on iPhone** note gives the Shortcuts recipe with this server's address
@@ -43,7 +72,8 @@ Creating accounts stays on the server's terminal, below: there are no sign-ups.
 API behind it: `PUT /api/auth/me`, `GET|DELETE /api/auth/telegram`, `POST /api/auth/telegram/code`,
 `GET|DELETE /api/auth/sessions` (list; log out the others), `DELETE /api/auth/sessions/:id`,
 `POST /api/spaces`, `DELETE /api/spaces/:id` (owners; body `{ "name": "<the space's name>" }`),
-`GET|POST /api/spaces/:id/members`, `PUT|DELETE /api/spaces/:id/members/:userId`,
+`GET|POST /api/spaces/:id/members`, `PUT|DELETE /api/spaces/:id/members/:userId` (role `owner`,
+`editor` or `viewer`), `GET /api/spaces` (each space with the caller's `role`),
 `GET|POST /api/tokens`, `DELETE /api/tokens/:id` (only the caller's own tokens). Session ids in
 the API are the first 16 hex digits of the stored hash, never the cookie value.
 
@@ -76,7 +106,8 @@ server first cannot claim it without access to its log.
 
 **Everyone else joins with an invite link.** The server's first account (who set it up) makes
 links in Settings › Server accounts: each works once, for 7 days, and can make the new account a
-member of one of its spaces, as editor or owner. Whoever opens the link sees who invited them, and
+member of one of its spaces, as editor, viewer or owner (the link carries the role, and a viewer's
+says they will be able to read and comment). Whoever opens the link sees who invited them, and
 chooses their name, username and password; nobody sends a password around. Only a hash of each
 link is stored (`invites` table), and an open invite can be revoked. Everyone else's Settings
 says whom to ask.
@@ -108,7 +139,7 @@ pnpm vasta user remove <username>                       # refused while they are
 pnpm vasta space list                                   # ids, names, members
 pnpm vasta space create "Home" --owner arie
 pnpm vasta space rename "Home" Casa
-pnpm vasta space share "Home" ana [--role editor|owner]
+pnpm vasta space share "Home" ana [--role editor|owner|viewer]
 pnpm vasta space share --all tester --role owner        # every space (test copies)
 pnpm vasta space unshare "Home" ana
 

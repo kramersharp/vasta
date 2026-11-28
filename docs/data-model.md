@@ -92,7 +92,7 @@ author** adds, changes or deletes a comment: the server's store refuses a user's
 otherwise (`commentAuthorshipProblem`, `WriteRefused`): `403` over HTTP, the change refused whole
 in a push. The object page lists them under the text (`ObjectComments`; @ offers the members;
 ⌘ Enter sends; authors edit and delete theirs). They are not in full-text search or the activity
-log. Agents read them in `get_object` and write with `add_comment`.
+log. Agents read them in `get_object` and write with `add_comment`. Comments are the one thing a space's **viewers** may write ([accounts.md](accounts.md#roles)): the store takes a viewer's write only when it changes nothing but their own comments.
 
 ## Sprints
 
