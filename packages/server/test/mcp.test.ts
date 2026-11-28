@@ -167,6 +167,27 @@ describe('MCP endpoint', () => {
     await expect(call('update_object', { id: dune.id, properties: { score: 3 } })).rejects.toThrow('computed by a formula')
   })
 
+  it('refuses captures and daily note writes into a daily note hidden from agents', async () => {
+    const { store, call, app } = await setup()
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    await call('create_object', { type: 'Page', title: 'Diary', tags: ['private'] })
+    const tag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'private')!
+    expect((await owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hiddenTagIds: [tag.id] }) })).status).toBe(200)
+    const daily = store.listTypes('s').find((t) => t.system === 'daily-note')!
+    // Today's note does not exist yet, and the default template would make it with the hidden tag.
+    store.putObject(newObject(daily, { title: 'Day', tagIds: [tag.id], template: { kind: 'template', name: 'Day', default: true } }, 'day-template', AT))
+    await expect(call('capture', { text: 'Buy milk' })).rejects.toThrow('hidden from agents')
+    await expect(call('write_daily_note', { markdown: 'More' })).rejects.toThrow('hidden from agents')
+    expect(store.findObjectOnDay(daily.id, '2026-10-19')).toBeUndefined()
+    // Today's note exists, with the hidden tag.
+    const body = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Private' }] }] }
+    store.putObject(newObject(daily, { title: '2026-10-19', date: { start: '2026-10-19T00:00:00.000Z', resolution: 'day' }, tagIds: [tag.id], content: { body } as never }, 'today-note', AT))
+    const before = JSON.stringify(store.getObject('today-note')!.content)
+    await expect(call('capture', { text: 'Buy milk' })).rejects.toThrow('hidden from agents')
+    await expect(call('write_daily_note', { markdown: 'More' })).rejects.toThrow('hidden from agents')
+    expect(JSON.stringify(store.getObject('today-note')!.content)).toBe(before)
+  })
+
   it('shows nothing of hidden, trashed or other spaces’ objects through the objects agents see', async () => {
     const { call, store, app } = await setup()
     const book = store.getType('book')!

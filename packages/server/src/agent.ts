@@ -1029,13 +1029,24 @@ export class AgentTools {
     return note && this.visible(note) ? { day, ...this.getObject(note.id) } : { day, id: null }
   }
 
+  /**
+   * Refuse a write into a day's note agents may not see: the note there is hidden, or, when there
+   * is none yet, the type's default template would make it with a hidden tag.
+   */
+  private assertDailyNoteVisible(spaceId: Id, day: string) {
+    const typeId = builtinTypeId(spaceId, 'daily-note')
+    const existing = this.store.findObjectOnDay(typeId, day)
+    const template = existing ? undefined : defaultTemplate(this.store.listTemplates(spaceId), typeId)
+    const hidden = existing ? !this.visible(existing) : !!template && hiddenByTags({ id: template.id, tagIds: template.tagIds }, this.hiddenTags(spaceId))
+    if (hidden) throw new AgentError(`the daily note of ${day} is hidden from agents`)
+  }
+
   writeDailyNote(markdown: string, spaceQuery?: string, day = this.captures.today()) {
     if (!isValidDay(day)) throw new AgentError('day must be YYYY-MM-DD')
     const blocks = this.doc(markdown).content
     if (!blocks.some((block) => block.type !== 'paragraph' || block.content?.length)) throw new AgentError('daily note text is required')
     const space = this.space(spaceQuery, true)
-    const existing = this.store.findObjectOnDay(builtinTypeId(space.id, 'daily-note'), day)
-    if (existing && !this.visible(existing)) throw new AgentError(`the daily note of ${day} is hidden from agents`)
+    this.assertDailyNoteVisible(space.id, day)
     const note = writeDailyText(this.store, space.id, day, this.options.now(), blocks)
     this.changed(note)
     return { day, ...this.getObject(note.id) }
@@ -1598,6 +1609,7 @@ export class AgentTools {
   /** A note into today's daily note, like the quick capture (links in it are saved as weblinks). */
   async capture(input: { text: string; space?: string }) {
     const space = this.space(input.space, true)
+    this.assertDailyNoteVisible(space.id, this.captures.today())
     const result = await this.captures.note({ text: input.text, spaceId: space.id, channel: 'agent' })
     return { dailyNoteId: result.dailyNote!.id, url: this.url(result.dailyNote!.id), objects: result.objects.map((o) => ({ id: o.id, title: o.title })) }
   }
