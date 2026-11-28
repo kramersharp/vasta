@@ -384,6 +384,54 @@ describe('MCP endpoint', () => {
     expect(shown.id).toBeTruthy()
   })
 
+  it('shows nothing hidden, trashed or of other spaces through query fields', async () => {
+    const { store, call, app } = await setup()
+    const book = store.getType('book')!
+    store.putType({ ...book, properties: [...book.properties, { id: 'byTitle', kind: 'formula', name: 'By title', expression: '{author.title}' }] })
+    const hidden = await call('create_object', { type: 'Page', title: 'Hidden Author', tags: ['secret'] })
+    const trashed = await call('create_object', { type: 'Page', title: 'Trashed Author' })
+    store.putObject({ id: 'outsider', spaceId: 'x', typeId: store.listTypes('x').find((t) => t.system === 'page')!.id, title: 'Outsider', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, createdAt: AT, updatedAt: AT })
+    await call('create_object', { type: 'Book', title: 'Dune', properties: { Author: 'Hidden Author' }, markdown: `With\n\n![Hidden Author](vasta://o/${hidden.id})` })
+    await call('create_object', { type: 'Book', title: 'Emma', properties: { Author: 'Trashed Author' } })
+    store.putObject(newObject(store.getType('book')!, { title: 'Ubik', props: { author: { kind: 'relation', value: ['outsider'] } } }, 'ubik', AT))
+    await call('trash_object', { id: trashed.id })
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    const tag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'secret')!
+    await owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hiddenTagIds: [tag.id] }) })
+    const result = await call('query', { types: ['Book'], fields: ['Author', 'By title', 'Notes'] })
+    expect(result.objects.map((o: { title: string }) => o.title).sort()).toEqual(['Dune', 'Emma', 'Ubik'])
+    expect(JSON.stringify(result)).not.toMatch(/Hidden Author|Trashed Author|Outsider/)
+  })
+
+  it('pages without repeats or gaps when sort keys tie, even after an edit between pages', async () => {
+    const { store, call } = await setup()
+    for (let i = 0; i < 6; i++) await call('create_object', { type: 'Book', title: 'Same' })
+    for (const sort of [[{ field: 'title' }], undefined]) {
+      const ids: string[] = []
+      const first = await call('query', { types: ['Book'], ...(sort ? { sort } : {}), limit: 3 })
+      ids.push(...first.objects.map((o: { id: string }) => o.id))
+      // An edit moves the object to the front of the store's own order (latest change first).
+      const edited = store.listObjects('book').find((o) => !ids.includes(o.id))!
+      store.putObject({ ...store.getObject(edited.id)!, updatedAt: '2026-10-20T00:00:00.000Z' })
+      const second = await call('query', { types: ['Book'], ...(sort ? { sort } : {}), limit: 3, offset: first.nextOffset })
+      ids.push(...second.objects.map((o: { id: string }) => o.id))
+      expect(new Set(ids).size).toBe(6)
+    }
+  })
+
+  it('asks for a property named like a built-in field as property:Name', async () => {
+    const { call } = await setup()
+    await call('create_type', { name: 'Swatch', properties: [{ name: 'Color', kind: 'text' }, { name: 'Link', kind: 'url' }, { name: 'Date', kind: 'date' }] })
+    await call('create_object', { type: 'Swatch', title: 'Sea', color: 'blue', properties: { Color: 'teal green', Link: 'https://example.com/sea', Date: '2026-10-01' } })
+    const builtIn = (await call('query', { types: ['Swatch'], fields: ['Color'] })).objects[0]
+    expect(builtIn.color).toBe('blue')
+    expect(builtIn.properties).toBeUndefined()
+    const custom = (await call('query', { types: ['Swatch'], fields: ['property:Color', 'property:link', 'property:Date'] })).objects[0]
+    expect(custom.color).toBeUndefined()
+    expect(custom.properties).toEqual({ Color: 'teal green', Link: 'https://example.com/sea', Date: '2026-10-01' })
+    await expect(call('query', { types: ['Swatch'], fields: ['property:Rating'] })).rejects.toThrow('unknown field "property:Rating"')
+  })
+
   it('keeps out objects of other spaces and tokens without the api scope', async () => {
     const { call, store, app, connect } = await setup()
     const other = store.putObject({ id: 'secret', spaceId: 'x', typeId: store.listTypes('x').find((t) => t.system === 'page')!.id, title: 'Secret', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, createdAt: AT, updatedAt: AT })

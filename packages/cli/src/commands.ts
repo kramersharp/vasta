@@ -395,11 +395,14 @@ export async function runCommand(argv: string[], call: Call, stdin: () => Promis
         ...(values.fields ? { fields: values.fields.split(',').map((f) => f.trim()).filter(Boolean) } : {}),
         ...(values.offset ? { offset: Number(values.offset) } : {}),
       })
-      // With --fields, each object's values follow it on one line ("Key: A-1 · Tags: work").
+      // With --fields, each object's values follow it on one line ("Key: A-1 · Tags: work"), then
+      // its text fields, indented, as Markdown.
       const shown = (o: Summary) => {
         const { id, title, type, updatedAt, date, preview, url, properties, text, ...builtIns } = o as unknown as Record<string, unknown>
         const pairs = Object.entries({ ...builtIns, ...(properties as Record<string, unknown> | undefined) }).map(([name, value]) => `${name}: ${valueText(value)}`)
-        return pairs.length ? `\n    ${pairs.join(' · ')}` : ''
+        const lines = pairs.length ? [`    ${pairs.join(' · ')}`] : []
+        for (const [name, markdown] of Object.entries((text as Record<string, string> | undefined) ?? {})) lines.push(`    ${name}:`, ...markdown.split('\n').map((line) => (line ? `      ${line}` : '')))
+        return lines.length ? `\n${lines.join('\n')}` : ''
       }
       return out(result, (r: { total: number; objects: Summary[]; nextOffset?: number }) =>
         r.objects.length

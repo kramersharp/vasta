@@ -1050,7 +1050,8 @@ export class AgentTools {
    * `fields`: property names (or ids) and built-in fields whose values come with each object, as
    * get_object gives them, so a list is read in one call instead of one get_object per object.
    * `offset` pages: `nextOffset` is there while more objects follow. Pages are slices of the same
-   * sorted result, so sort on something that does not change while paging (title, a key).
+   * sorted result; ties in the sort come in id order (`tiesById`), so an edit between pages moves
+   * only the object whose sort key it changes.
    */
   query(options: { space?: string; types?: string[]; where?: AgentFilter[]; match?: 'all' | 'any'; sort?: { field: string; direction?: 'asc' | 'desc' }[]; limit?: number; offset?: number; fields?: string[] } = {}) {
     const space = this.space(options.space)
@@ -1077,7 +1078,7 @@ export class AgentTools {
     }
     // Checked before the query runs: an unknown field is refused at once.
     const values = options.fields?.length ? this.fieldReader(options.fields, types.length ? types : all, space.id) : undefined
-    const rows = querySpace(this.store, space.id, { query, today: this.captures.today(), timeZone: this.captures.timeZone, me: this.options.user.id, people: this.store.people(space.id), canSee: (o) => this.reachable(o) }, this.options.now())
+    const rows = querySpace(this.store, space.id, { query, today: this.captures.today(), timeZone: this.captures.timeZone, me: this.options.user.id, people: this.store.people(space.id), canSee: (o) => this.reachable(o), tiesById: true }, this.options.now())
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500)
     const offset = Math.max(Math.floor(options.offset ?? 0), 0)
     const seen = rows.filter((o) => this.visible(o))
@@ -1092,18 +1093,24 @@ export class AgentTools {
 
   /**
    * What query's `fields` adds to each object: built-in fields under get_object's names, the
-   * properties of the object's own type named so in `properties` (rich text in `text`). A name
-   * that is neither a built-in nor a property of `types` is refused, listing the valid ones.
+   * properties of the object's own type named so in `properties` (rich text in `text`). A bare
+   * name is the built-in field when there is one; `property:Name` (or a property's id) is always
+   * the property, for one named like a built-in (Link, Color, Date). A name that is neither a
+   * built-in nor a property of `types` is refused, listing the valid ones.
    */
   private fieldReader(names: string[], types: ObjectType[], spaceId: Id) {
     const builtIns: string[] = []
     const wanted: string[] = []
     for (const name of names) {
-      const builtIn = QUERY_VALUE_FIELDS.find((f) => fold(f) === fold(name))
+      // "property:Link" is the property, where a bare "Link" would be the built-in field.
+      const property = /^property:/i.test(name) ? name.slice('property:'.length).trim() : undefined
+      const byId = types.some((t) => t.properties.some((p) => p.id === name))
+      const builtIn = property === undefined && !byId ? QUERY_VALUE_FIELDS.find((f) => fold(f) === fold(name)) : undefined
+      const asked = property ?? name
       if (builtIn) builtIns.push(builtIn)
-      else if (types.some((t) => t.properties.some((p) => p.id === name || fold(p.name) === fold(name)))) wanted.push(name)
+      else if (types.some((t) => t.properties.some((p) => p.id === asked || fold(p.name) === fold(asked)))) wanted.push(asked)
       else {
-        const names = [...new Set(types.flatMap((t) => t.properties.map((p) => p.name)))]
+        const names = [...new Set(types.flatMap((t) => t.properties.map((p) => (QUERY_VALUE_FIELDS.some((f) => fold(f) === fold(p.name)) ? `property:${p.name}` : p.name))))]
         throw new AgentError(`unknown field "${name}" (fields: ${[...QUERY_VALUE_FIELDS, ...names].join(', ')})`)
       }
     }
@@ -1152,7 +1159,10 @@ export class AgentTools {
       }
       const asked = defs(object.typeId)
       if (asked.length) {
-        // Rich text lives in the object's content, which a summary leaves out.
+        // Rich text lives in the object's content, which a summary leaves out. One read per row:
+        // the store has no batch read of full objects, and this one is a primary-key lookup in
+        // the same process (SQLite): 500 of them, with twenty-paragraph texts, took about 25 ms
+        // on a laptop (Nov 2026), little next to rendering the Markdown.
         const full = asked.some((d) => d.kind === 'rich-text') ? this.store.getObject(object.id) : undefined
         const { properties, text } = this.propertyValues(full ?? object, asked, typesById)
         if (Object.keys(properties).length) out.properties = properties

@@ -12,7 +12,10 @@ GitHub release page.
   (and tags, who made and changed an object, and the like) whose values come with each object as
   `get_object` gives them, so syncing a list no longer needs one `get_object` per object. It also
   takes `offset`, and answers `nextOffset` while more follow, to read past 500 results.
-  `vasta query` has `--fields` and `--offset`.
+  `vasta query` has `--fields` and `--offset`, and prints the text fields asked for under each
+  object. A property named like a built-in field (a custom Link, Color or Date) is asked for as
+  `property:Link`. Objects that tie in the sort come in id order, so pages neither repeat nor skip
+  an object while others are edited.
 
 ### Fixed
 

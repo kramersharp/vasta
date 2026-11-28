@@ -315,7 +315,7 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
     {
       title: 'Query objects',
       description:
-        'Objects of some types, filtered and sorted, like a query in the app. Fields are property names, "Relation.Field" through a relation, or title, tags, createdAt, updatedAt, createdBy, updatedBy, createdVia, updatedVia (the agent an object was written through: "createdVia is-not-empty" finds what agents wrote), date, type. People by username or name, "me" for the user ("Assignee contains me"). Operators: is, is-not, contains, not-contains, starts-with, is-empty, is-not-empty, is-checked, is-not-checked, gt, gte, lt, lte, before, after. Dates as YYYY-MM-DD. With fields, each object carries those values as get_object gives them (properties by name, tags, createdBy…), so a list needs no get_object per object. More than limit: pass nextOffset back as offset, with a sort that holds while paging.',
+        'Objects of some types, filtered and sorted, like a query in the app. Fields are property names, "Relation.Field" through a relation, or title, tags, createdAt, updatedAt, createdBy, updatedBy, createdVia, updatedVia (the agent an object was written through: "createdVia is-not-empty" finds what agents wrote), date, type. People by username or name, "me" for the user ("Assignee contains me"). Operators: is, is-not, contains, not-contains, starts-with, is-empty, is-not-empty, is-checked, is-not-checked, gt, gte, lt, lte, before, after. Dates as YYYY-MM-DD. With fields, each object carries those values as get_object gives them (properties by name, tags, createdBy…), so a list needs no get_object per object. A property named like a built-in field (Link, Color, Date) is asked for as "property:Link". More than limit: pass nextOffset back as offset; ties in the sort come in id order, so pages hold while objects change.',
       inputSchema: {
         space,
         types: z.array(z.string()).optional().describe('Type names or ids; all types when omitted'),
@@ -335,7 +335,7 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
         fields: z
           .array(z.string())
           .optional()
-          .describe('Property names, and tags, createdAt, createdBy, updatedBy, createdVia, updatedVia, coverUrl, icon, color or link, whose values come with each object (properties under "properties", rich text under "text")'),
+          .describe('Property names, and tags, createdAt, createdBy, updatedBy, createdVia, updatedVia, coverUrl, icon, color or link, whose values come with each object (properties under "properties", rich text under "text"); "property:Name" for a property named like one of those'),
       },
       annotations: READ,
     },
