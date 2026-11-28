@@ -459,9 +459,9 @@ const http = {
     form.set('file', file)
     return request<ObjectRecord>('POST', `/api/spaces/${spaceId}/files`, form)
   },
-  /** Which of these media files (by key) the server lacks. */
-  missingMedia: (keys: string[]) => request<{ missing: string[] }>('POST', '/api/import/media', { keys }),
-  /** Store a media file under its key ("<sha256>.<extension>"). */
+  /** Which of these media files (by key), for an import into the space, the server lacks; only those can be sent. */
+  missingMedia: (keys: string[], spaceId: Id) => request<{ missing: string[] }>('POST', '/api/import/media', { keys, spaceId }),
+  /** Store a media file under its key ("<sha256>.<extension>"), one missingMedia answered. */
   putMedia: (key: string, data: Uint8Array) => request<void>('PUT', `/api/import/media/${key}`, new Blob([data as Uint8Array<ArrayBuffer>])),
   /** Import a Capacities export's space folder into a space (lib/capacities-import.ts). */
   importCapacities: (spaceId: Id, body: { markdown: Record<string, string>; media: Record<string, { key: string; name: string; sizeBytes: number; mimeType?: string }> }) =>

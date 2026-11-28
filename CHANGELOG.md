@@ -15,6 +15,14 @@ GitHub release page.
 - **Agents: `capture` keeps out of a daily note hidden from agents**, as `write_daily_note` does,
   and both refuse when today's note does not exist yet and its default template would give it a
   tag hidden from agents.
+- **Import checks the ids of moved notes.** Rows whose ids already belong to another space are
+  refused, and a stored row never changes space.
+- **Import takes only the files its notes use.** The server accepts a file sent to an import only
+  when that import asked for it.
+- **Sync keeps refused changes out of the server's clock.** A change the server refuses no longer
+  moves its clock forward.
+- **Space invites follow their maker's role.** An invite into a space opens only while the account
+  that made it is still an owner of the space, and goes away when they stop being one.
 
 ## 0.14.0 (2026-11-24)
 

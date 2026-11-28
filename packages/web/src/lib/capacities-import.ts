@@ -158,7 +158,7 @@ export async function importExport(archive: ExportArchive, folder: string, space
     const data = unpack(archive.data, entry)
     const name = path.slice(path.lastIndexOf('/') + 1)
     const key = await mediaKey(data, name)
-    const { missing } = await api.missingMedia([key])
+    const { missing } = await api.missingMedia([key], spaceId)
     if (missing.length) await api.putMedia(key, data)
     const mimeType = MIME_BY_EXTENSION[name.slice(name.lastIndexOf('.') + 1).toLowerCase()]
     media[path] = { key, name, sizeBytes: data.byteLength, ...(mimeType ? { mimeType } : {}) }

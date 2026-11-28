@@ -275,4 +275,9 @@ export class NodeStore extends Store {
   deleteInvite(id: Id) {
     this.db.prepare('DELETE FROM invites WHERE id = ?').run(id)
   }
+
+  /** Delete the invites a user made into a space. */
+  deleteSpaceInvites(createdBy: Id, spaceId: Id) {
+    this.db.prepare('DELETE FROM invites WHERE created_by = ? AND space_id = ?').run(createdBy, spaceId)
+  }
 }
