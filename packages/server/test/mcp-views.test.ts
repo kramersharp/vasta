@@ -201,3 +201,219 @@ describe('query tool: groups and nested filters', () => {
     await expect(call('query', { types: ['Book'], groupBy: 'Notes' })).rejects.toThrow('cannot be grouped')
   })
 })
+
+// A view the user saved in the app: Books by Herbert, tagged Secret or Work.
+async function hiddenTargets() {
+  const ctx = await setup()
+  const { store } = ctx
+  const tagType = store.getType(builtinTypeId('s', 'tag'))!
+  const pageType = store.getType(builtinTypeId('s', 'page'))!
+  store.putObject(newObject(tagType, { title: 'Secret' }, 'secret', AT))
+  store.putObject(newObject(tagType, { title: 'Work' }, 'work', AT))
+  store.putObject({ ...newObject(pageType, { title: 'Frank Herbert' }, 'herbert', AT), tagIds: ['secret'] })
+  store.putObject(newObject(pageType, { title: 'Tolkien' }, 'tolkien', AT))
+  const book = store.getType('book')!
+  const filter = {
+    kind: 'group' as const,
+    operator: 'and' as const,
+    items: [
+      { kind: 'filter' as const, field: 'author', operator: 'is' as const, value: { kind: 'literal' as const, value: ['herbert'] } },
+      { kind: 'group' as const, operator: 'or' as const, items: [{ kind: 'filter' as const, field: 'tags', operator: 'contains' as const, value: { kind: 'literal' as const, value: ['secret', 'work'] } }] },
+      { kind: 'filter' as const, field: 'rating', operator: 'gte' as const, value: { kind: 'literal' as const, value: 3 } },
+    ],
+  }
+  store.putType({ ...book, views: [...book.views, { id: 'v', name: 'By author', layout: 'list', filter }] })
+  store.putSpace({ ...store.getSpace('s')!, agents: { hiddenTagIds: ['secret'] } })
+  return { ...ctx, filter }
+}
+
+describe('views and groups name nothing hidden from agents', () => {
+  it('list_views redacts filter values hidden from agents, without their ids', async () => {
+    const { call } = await hiddenTargets()
+    const view = (await call('list_views', { type: 'Book' }))[1]
+    expect(view.where).toEqual([
+      { field: 'Author', operator: 'is', value: '(hidden)' },
+      { match: 'any', where: [{ field: 'tags', operator: 'contains', value: ['(hidden)', 'Work'] }] },
+      { field: 'Rating', operator: 'gte', value: 3 },
+    ])
+    expect(JSON.stringify(view)).not.toMatch(/herbert|secret/i)
+  })
+
+  it('update_view keeps a redacted condition sent back as listed, and refuses to change or drop it', async () => {
+    const { store, call, filter } = await hiddenTargets()
+    const stored = () => store.getType('book')!.views.find((v) => v.id === 'v')!.filter
+    const listed = (await call('list_views', { type: 'Book' }))[1]
+    // Sent back as listed, with another condition changed and a layout: the hidden values stay.
+    const where = structuredClone(listed.where)
+    where[2] = { field: 'Rating', operator: 'gte', value: 4 }
+    await call('update_view', { type: 'Book', view: 'v', layout: 'grid', where })
+    expect(stored()!.items.slice(0, 2)).toEqual(filter.items.slice(0, 2))
+    expect(stored()!.items[2]).toMatchObject({ value: { kind: 'literal', value: 4 } })
+    // Changing a redacted condition, dropping one or clearing the filter is refused.
+    const before = structuredClone(stored())
+    const refused = async (w: unknown[], message: string) => {
+      await expect(call('update_view', { type: 'Book', view: 'v', where: w })).rejects.toThrow(message)
+      expect(stored()).toEqual(before)
+    }
+    await refused([where[0], where[2]], 'hidden from agents')
+    await refused([{ field: 'Author', operator: 'is-not', value: '(hidden)' }, where[1], where[2]], 'hidden from agents')
+    await refused([where[0], { match: 'any', where: [{ field: 'tags', operator: 'contains', value: '(hidden)' }] }, where[2]], 'hidden from agents')
+    await refused([], 'hidden from agents')
+    // A new view cannot name a hidden value either.
+    await expect(call('create_view', { type: 'Book', name: 'X', where: [{ field: 'Author', operator: 'is', value: '(hidden)' }] })).rejects.toThrow('no object "(hidden)"')
+  })
+
+  it('query groups objects whose related object is hidden under no value', async () => {
+    const { store, call } = await hiddenTargets()
+    store.putObject({ ...store.getObject('dune')!, props: { ...store.getObject('dune')!.props, author: { kind: 'relation', value: ['herbert'] } } })
+    store.putObject({ ...store.getObject('hobbit')!, props: { ...store.getObject('hobbit')!.props, author: { kind: 'relation', value: ['tolkien'] } } })
+    const grouped = await call('query', { types: ['Book'], groupBy: 'Author', sort: [{ field: 'title' }] })
+    expect(grouped.groups.map((g: { value: string | null; objects: { title: string }[] }) => [g.value, titles(g.objects)])).toEqual([
+      ['Tolkien', ['The Hobbit']],
+      [null, ['Dune', 'Foundation', 'Untitled']],
+    ])
+    expect(JSON.stringify(grouped)).not.toContain('Herbert')
+  })
+})
+
+describe('view filters offer what the app’s filter editor offers', () => {
+  it('a relation to any type reaches only built-in fields in a view, as the filter menu does', async () => {
+    const { store, call } = await setup()
+    await expect(call('create_view', { type: 'Book', name: 'X', where: [{ field: 'Author.Rating', operator: 'gte', value: 3 }] })).rejects.toThrow('unknown field "Author.Rating"')
+    expect(store.getType('book')!.views.map((v) => v.name)).toEqual(['All'])
+    expect(await call('create_view', { type: 'Book', name: 'Y', where: [{ field: 'Author.title', operator: 'contains', value: 'Herb' }] })).toMatchObject({ where: [{ field: 'Author.title', operator: 'contains', value: 'Herb' }] })
+    // The query tool still reaches every type's fields through such a relation.
+    expect((await call('query', { types: ['Book'], where: [{ field: 'Author.Rating', operator: 'gte', value: 3 }] })).total).toBe(0)
+  })
+})
+
+describe('round 2: structure, variables, formulas and host', () => {
+  it('keeps the all/any of every group around a redacted condition, and where it sits', async () => {
+    const { store, call, filter } = await hiddenTargets()
+    const stored = () => store.getType('book')!.views.find((v) => v.id === 'v')!.filter
+    const listed = (await call('list_views', { type: 'Book' }))[1]
+    const refused = async (args: Record<string, unknown>) => {
+      await expect(call('update_view', { type: 'Book', view: 'v', ...args })).rejects.toThrow('hidden from agents')
+      expect(stored()).toEqual(filter)
+    }
+    await refused({ match: 'any' })
+    await refused({ where: listed.where, match: 'any' })
+    const where = structuredClone(listed.where)
+    await refused({ where: [where[0], { ...where[1], match: 'all' }, where[2]] })
+    await refused({ where: [{ match: 'all', where: [where[0]] }, where[1], where[2]] })
+    await refused({ where: [where[1], where[0], where[2]] })
+    // Visible conditions around them can still move and change; the same match is accepted.
+    await call('update_view', { type: 'Book', view: 'v', match: 'all', where: [where[0], where[1], { field: 'Rating', operator: 'gte', value: 2 }, { field: 'title', operator: 'contains', value: 'u' }] })
+    expect(stored()!.items.slice(0, 2)).toEqual(filter.items.slice(0, 2))
+    expect(stored()!.items).toHaveLength(4)
+  })
+
+  it('lists and keeps every filter variable the app saves', async () => {
+    const { store, call } = await setup()
+    for (const type of createBuiltinTypes('s', AT, ['sprint'])) store.putType(type)
+    const book = store.getType('book')!
+    store.putType({ ...book, properties: [...book.properties, { id: 'sprint', kind: 'relation', name: 'Sprint', targetTypeIds: [builtinTypeId('s', 'sprint')], multiple: false }] })
+    const v = (name: 'parent' | 'today' | 'me' | 'current-sprint', extra = {}) => ({ kind: 'variable' as const, name, ...extra })
+    const items = [
+      { kind: 'filter' as const, field: 'started', operator: 'after' as const, value: v('parent', { field: 'createdAt' }) },
+      { kind: 'filter' as const, field: 'author', operator: 'is' as const, value: v('parent') },
+      { kind: 'filter' as const, field: 'sprint', operator: 'contains' as const, value: v('current-sprint') },
+      { kind: 'filter' as const, field: 'createdBy', operator: 'contains' as const, value: v('me') },
+      { kind: 'filter' as const, field: 'updatedAt', operator: 'after' as const, value: v('today', { offsetDays: -7 }) },
+    ]
+    const filter = { kind: 'group' as const, operator: 'and' as const, items }
+    const fresh = store.getType('book')!
+    store.putType({ ...fresh, views: [...fresh.views, { id: 'vars', name: 'Vars', layout: 'list', filter }] })
+    const listed = (await call('list_views', { type: 'Book' }))[1]
+    expect(listed.where).toEqual([
+      { field: 'Started', operator: 'after', value: 'parent.createdAt' },
+      { field: 'Author', operator: 'is', value: 'parent' },
+      { field: 'Sprint', operator: 'contains', value: 'current-sprint' },
+      { field: 'createdBy', operator: 'contains', value: 'me' },
+      { field: 'updatedAt', operator: 'after', value: 'today-7' },
+    ])
+    await call('update_view', { type: 'Book', view: 'vars', layout: 'grid', where: listed.where })
+    expect(store.getType('book')!.views[1]!.filter).toEqual(filter)
+    const made = await call('create_view', { type: 'Book', name: 'Again', where: listed.where })
+    expect(store.getType('book')!.views.find((x) => x.id === made.id)!.filter).toEqual(filter)
+    // Each only where the app offers it.
+    await expect(call('create_view', { type: 'Book', name: 'X', where: [{ field: 'Author', operator: 'is', value: 'current-sprint' }] })).rejects.toThrow('no object "current-sprint"')
+    await expect(call('create_view', { type: 'Book', name: 'X', where: [{ field: 'Genre', operator: 'is', value: 'parent' }] })).rejects.toThrow('no option "parent"')
+  })
+
+  it('groups by a formula that reads related objects, as the app does', async () => {
+    const { store, call } = await hiddenTargets()
+    const book = store.getType('book')!
+    store.putType({ ...book, properties: [...book.properties, { id: 'writer', kind: 'formula', name: 'Writer', expression: '{author.title}' }] })
+    store.putObject({ ...store.getObject('hobbit')!, props: { ...store.getObject('hobbit')!.props, author: { kind: 'relation', value: ['tolkien'] } } })
+    store.putObject({ ...store.getObject('dune')!, props: { ...store.getObject('dune')!.props, author: { kind: 'relation', value: ['herbert'] } } })
+    const grouped = await call('query', { types: ['Book'], groupBy: 'Writer', sort: [{ field: 'title' }] })
+    const groups = grouped.groups.map((g: { value: string | null; objects: { title: string }[] }) => [g.value, titles(g.objects)])
+    expect(groups[0]).toEqual([expect.stringContaining('Tolkien'), ['The Hobbit']])
+    expect(JSON.stringify(grouped)).not.toContain('Herbert')
+  })
+
+  it('filters a weblink view by host, as the app offers', async () => {
+    const { store, call } = await setup()
+    const made = await call('create_view', { type: 'Weblink', name: 'Docs', where: [{ field: 'host', operator: 'contains', value: 'example.com' }] })
+    expect(made.where).toEqual([{ field: 'host', operator: 'contains', value: 'example.com' }])
+    expect(store.getType(builtinTypeId('s', 'weblink'))!.views.find((x) => x.id === made.id)!.filter!.items[0]).toMatchObject({ field: 'host' })
+    await expect(call('create_view', { type: 'Book', name: 'X', where: [{ field: 'host', operator: 'contains', value: 'x' }] })).rejects.toThrow('unknown field "host"')
+  })
+})
+
+describe('round 3: related literals, group bounds, sorts and query lookup', () => {
+  it('redacts a literal on a field of related objects when the relation can point at something hidden', async () => {
+    const { store, call } = await hiddenTargets()
+    const book = store.getType('book')!
+    const filter = { kind: 'group' as const, operator: 'and' as const, items: [{ kind: 'filter' as const, field: 'author.title', operator: 'is' as const, value: { kind: 'literal' as const, value: 'Frank Herbert' } }, { kind: 'filter' as const, field: 'title', operator: 'contains' as const, value: { kind: 'literal' as const, value: 'u' } }] }
+    store.putType({ ...book, views: [...book.views, { id: 'lit', name: 'Lit', layout: 'list', filter }] })
+    const listed = (await call('list_views', { type: 'Book' })).find((v: { id: string }) => v.id === 'lit')
+    expect(listed.where).toEqual([{ field: 'Author.title', operator: 'is', value: '(hidden)' }, { field: 'title', operator: 'contains', value: 'u' }])
+    expect(JSON.stringify(listed)).not.toContain('Herbert')
+    await call('update_view', { type: 'Book', view: 'lit', layout: 'grid', where: listed.where })
+    expect(store.getType('book')!.views.find((v) => v.id === 'lit')!.filter).toEqual(filter)
+    await expect(call('update_view', { type: 'Book', view: 'lit', where: [listed.where[1]] })).rejects.toThrow('hidden from agents')
+  })
+
+  it('bounds a grouped query: at most 100 groups and 500 objects in all, saying so', async () => {
+    const { store, call } = await setup()
+    const book = store.getType('book')!
+    for (let i = 0; i < 700; i++) store.putObject(newObject(book, { title: `Book ${i}` }, `b${i}`, AT))
+    const one = await call('query', { types: ['Book'], groupBy: 'title', limit: 1 })
+    expect(one.total).toBe(704)
+    expect(one.groupCount).toBe(704)
+    expect(one.groups).toHaveLength(100)
+    expect(one.truncated).toBe(true)
+    const many = await call('query', { types: ['Book'], groupBy: 'title', limit: 500 })
+    expect(many.groups.reduce((n: number, g: { objects: unknown[] }) => n + g.objects.length, 0)).toBeLessThanOrEqual(500)
+    expect(many.truncated).toBe(true)
+    const few = await call('query', { types: ['Book'], groupBy: 'Genre' })
+    expect(few.truncated).toBeUndefined()
+  })
+
+  it('sorts a Query object’s view by what its sort menu offers, and round-trips it', async () => {
+    const { store, call } = await setup()
+    const queryType = store.getType(builtinTypeId('s', 'query'))!
+    store.putObject({ ...newObject(queryType, { title: 'Links' }, 'links', AT), query: { typeIds: [builtinTypeId('s', 'weblink')] } })
+    for (const field of ['host', 'date', 'createdVia']) {
+      const changed = await call('update_view', { query: 'links', sort: [{ field, direction: 'asc' }] })
+      expect(changed.sort).toEqual([{ field, direction: 'asc' }])
+      expect(store.getObject('links')!.query!.sort).toEqual([{ field, direction: 'asc' }])
+      expect((await call('list_views', { query: 'links' }))[0].sort).toEqual([{ field, direction: 'asc' }])
+    }
+    await expect(call('update_view', { query: 'links', sort: [{ field: 'tags' }] })).rejects.toThrow('cannot sort by tags')
+    // A type's tab offers fewer: its sort menu has no host.
+    await expect(call('update_view', { type: 'Weblink', view: 'All', sort: [{ field: 'host' }] })).rejects.toThrow('cannot sort by host')
+  })
+
+  it('finds a Query object by title among those agents may see', async () => {
+    const { store, call } = await hiddenTargets()
+    const queryType = store.getType(builtinTypeId('s', 'query'))!
+    store.putObject({ ...newObject(queryType, { title: 'Reading' }, 'shown', AT), query: { typeIds: ['book'] } })
+    store.putObject({ ...newObject(queryType, { title: 'Reading' }, 'kept', '2026-10-20T00:00:00.000Z'), tagIds: ['secret'], query: { typeIds: ['book'] } })
+    expect((await call('list_views', { query: 'Reading' }))[0].id).toBe('shown')
+    expect((await call('update_view', { query: 'Reading', layout: 'grid' })).id).toBe('shown')
+    await expect(call('list_views', { query: 'kept' })).rejects.toThrow()
+  })
+})

@@ -586,7 +586,8 @@ export class AgentTools {
     if (input.type) return { kind: 'type' as const, space, all, type: this.type(space.id, input.type) }
     const queryType = builtinTypeId(space.id, 'query')
     const byId = this.store.getObject(input.query!)
-    const match = byId?.typeId === queryType ? byId : this.store.listObjects(queryType).find((o) => !o.template && fold(o.title) === fold(input.query!))
+    // By title, only among the Query objects agents may see, so one hidden from them does not stand in the way.
+    const match = byId?.typeId === queryType ? byId : this.store.listObjects(queryType).find((o) => !o.template && !o.deletedAt && this.visible(o) && fold(o.title) === fold(input.query!))
     if (!match) throw new AgentError(`no query "${input.query}" in ${space.name}`)
     const object = this.object(match.id, write)
     const typeIds = object.query?.typeIds ?? []
@@ -662,7 +663,7 @@ export class AgentTools {
    */
   private applyView(view: Omit<ViewDef, 'id' | 'name' | 'layout'> & { layout?: ViewLayout }, input: AgentViewInput, spaceId: Id, types: ObjectType[], all: ObjectType[], query: boolean) {
     const field = (name: string) => {
-      const found = resolveField(name, types, all)
+      const found = resolveField(name, types, all, true)
       if (splitPath(found.path)) throw new AgentError(`"${name}" is a field of related objects: only filters reach through relations`)
       return found
     }
@@ -670,9 +671,24 @@ export class AgentTools {
     if (input.layout !== undefined) view.layout = oneOf('layout', AGENT_VIEW_LAYOUTS, input.layout)
     const layout = view.layout ?? 'list'
     if (input.where !== undefined) {
-      if (input.where.length) view.filter = this.filterGroup(spaceId, { where: input.where, ...(input.match ? { match: input.match } : {}) }, types, all, true)
+      // Conditions the user saved on something hidden from agents come back as they were listed,
+      // and stay as saved: agents can neither read their values nor change or drop them.
+      // So do the groups around them: where each sits, and the all/any of its group and the outer ones.
+      const keep = this.redactedConditions(view.filter, all)
+      const filter = input.where.length ? this.filterGroup(spaceId, { where: input.where, ...(input.match ? { match: input.match } : {}) }, types, all, true, keep.length ? keep : undefined) : undefined
+      if (keep.some((k) => !k.used)) throw new AgentError(`this view's filter has conditions on something hidden from agents ("${HIDDEN_VALUE}" in list_views): send each back unchanged, as list_views shows it; they cannot be changed or removed here. Nothing was saved`)
+      if (filter && keep.length) {
+        const placed = new Map<Filter, string>()
+        groupChains(filter, (item, chain) => placed.set(item, chain))
+        if (keep.some((k) => placed.get(k.placed!) !== k.chain)) throw new AgentError(KEEP_GROUPS)
+      }
+      if (filter) view.filter = filter
       else unset('filter')
-    } else if (input.match !== undefined && view.filter) view.filter.operator = input.match === 'any' ? 'or' : 'and'
+    } else if (input.match !== undefined && view.filter) {
+      const operator = input.match === 'any' ? 'or' : 'and'
+      if (operator !== view.filter.operator && this.redactedConditions(view.filter, all).length) throw new AgentError(KEEP_GROUPS)
+      view.filter.operator = operator
+    }
     if (input.sort !== undefined) {
       if (input.sort.length > 1) throw new AgentError('a view sorts by one field')
       const rule = input.sort[0]
@@ -681,7 +697,9 @@ export class AgentTools {
         unset('sort')
       } else {
         const { path, def } = field(rule.field)
-        if (!['title', 'createdAt', 'updatedAt'].includes(path) && !(def && SORT_KINDS.includes(def.kind))) throw new AgentError(`a view cannot sort by ${rule.field}: sort by title, createdAt, updatedAt or a ${SORT_KINDS.join(', ')} property`)
+        // A type's tab sorts by what its menu lists; a Query object's editor offers every field that is not a list of ids, and selects.
+        if (query ? (fieldKind(path, def, all) === 'ids' && def?.kind !== 'select') || def?.kind === 'rich-text' : !['title', 'createdAt', 'updatedAt'].includes(path) && !(def && SORT_KINDS.includes(def.kind)))
+          throw new AgentError(query ? `a view cannot sort by ${rule.field}: sort by a field that is not tags, types, collections, people or related objects` : `a view cannot sort by ${rule.field}: sort by title, createdAt, updatedAt or a ${SORT_KINDS.join(', ')} property`)
         view.sort = [{ field: path, direction: rule.direction ?? (path === 'title' ? 'asc' : 'desc') }]
       }
     }
@@ -821,10 +839,74 @@ export class AgentTools {
         if (item.kind === 'group') return this.filterOut(item, all)
         const path = splitPath(item.field)
         const def = all.flatMap((t) => t.properties).find((p) => p.id === (path?.field ?? item.field))
-        const value = item.value?.kind === 'variable' ? variableName(item.value) : item.value && Array.isArray(item.value.value) ? item.value.value.map((id) => this.valueName(path?.field ?? item.field, def, id, all)) : item.value?.value
+        const inner = path?.field ?? item.field
+        const value = item.value?.kind === 'variable' ? variableName(item.value, all) : item.value?.kind === 'literal' && !Array.isArray(item.value.value) && this.hidesThrough(item.field, all) ? HIDDEN_VALUE : item.value && Array.isArray(item.value.value) ? item.value.value.map((id) => (this.hiddenValue(inner, def, id) ? HIDDEN_VALUE : this.valueName(inner, def, id, all))) : item.value?.value
         return { field: fieldName(item.field, all), operator: item.operator, ...(value !== undefined ? { value: Array.isArray(value) && value.length === 1 ? value[0] : value } : {}) }
       }),
     }
+  }
+
+  private readonly hidesThroughCache = new Map<string, boolean>()
+  /**
+   * Whether a value compared with a field of related objects ("Author.title is …") could tell about
+   * one hidden from agents: the relation can point at an object they may not see. Such values are
+   * redacted like hidden ids.
+   */
+  private hidesThrough(field: string, all: ObjectType[]): boolean {
+    const split = splitPath(field)
+    if (!split) return false
+    const owner = all.find((t) => t.properties.some((p) => p.id === split.relation))
+    const relation = owner?.properties.find((p) => p.id === split.relation)
+    if (!owner || relation?.kind !== 'relation') return true
+    const key = `${owner.spaceId}:${relation.targetTypeIds.join(',')}`
+    let hides = this.hidesThroughCache.get(key)
+    if (hides === undefined) {
+      const targets = relation.targetTypeIds.length ? relation.targetTypeIds.flatMap((id) => this.store.listObjects(id)) : this.store.listSpaceObjects(owner.spaceId)
+      hides = targets.some((o) => !this.visible(o))
+      this.hidesThroughCache.set(key, hides)
+    }
+    return hides
+  }
+
+  /** Whether an id a filter compares names an object or tag agents may not see. */
+  private hiddenValue(inner: string, def: PropertyDef | undefined, id: Id) {
+    return (inner === 'tags' || inner === 'collections' || def?.kind === 'relation') && !this.visibleId(id)
+  }
+
+  /** The conditions of a saved filter that name something hidden from agents, with the values agents read for them. */
+  private redactedConditions(group: FilterGroup | undefined, all: ObjectType[]): KeptConditions {
+    const out: KeptConditions = []
+    if (!group) return out
+    groupChains(group, (item, chain) => {
+      if (item.value?.kind !== 'literal') return
+      if (!Array.isArray(item.value.value)) {
+        if (this.hidesThrough(item.field, all)) out.push({ filter: item, shape: [HIDDEN_VALUE], chain, used: false })
+        return
+      }
+      const inner = splitPath(item.field)?.field ?? item.field
+      const def = all.flatMap((t) => t.properties).find((p) => p.id === inner)
+      const shape = item.value.value.map((id) => (this.hiddenValue(inner, def, id) ? HIDDEN_VALUE : id))
+      if (shape.includes(HIDDEN_VALUE)) out.push({ filter: item, shape, chain, used: false })
+    })
+    return out
+  }
+
+  /**
+   * A condition sent back with "(hidden)" values: the saved one it stands for, unchanged (same field,
+   * operator and visible values, as many hidden ones). Refused when none matches, or when several
+   * that look alike to agents differ in what they hide.
+   */
+  private keptCondition(spaceId: Id, input: AgentFilter, path: string, inner: string, def: PropertyDef | undefined, keep: KeptConditions): Filter {
+    const names = (Array.isArray(input.value) ? input.value : [String(input.value)]).map((n) => String(n).trim())
+    const shape = names.map((name) => (name === HIDDEN_VALUE ? HIDDEN_VALUE : this.idOf(spaceId, input.field, inner, def, name)))
+    const same = (a: string[], b: string[]) => a.length === b.length && a.every((v, i) => v === b[i])
+    const matches = keep.filter((k) => !k.used && k.filter.field === path && k.filter.operator === input.operator && same(k.shape, shape))
+    if (!matches.length) throw new AgentError(`${input.field} ${input.operator}: "${HIDDEN_VALUE}" stands for something hidden from agents in a condition the user saved; send that condition back unchanged, as list_views shows it (it cannot be changed here). Nothing was saved`)
+    if (new Set(matches.map((k) => JSON.stringify(k.filter.value))).size > 1) throw new AgentError(`${input.field} ${input.operator}: several saved conditions with "${HIDDEN_VALUE}" look alike to agents; change this view's filter in the app. Nothing was saved`)
+    const kept = matches[0]!
+    kept.used = true
+    kept.placed = structuredClone(kept.filter)
+    return kept.placed
   }
 
   private summary(object: ObjectSummary) {
@@ -1287,7 +1369,8 @@ export class AgentTools {
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500)
     const seen = rows.filter((o) => this.visible(o))
     if (!group) return { total: seen.length, objects: seen.slice(0, limit).map((o) => this.summary(o)) }
-    return { total: seen.length, groupBy: options.groupBy, groups: this.groups(seen, group.path, group.def, all, limit) }
+    const groups = this.groups(seen, group.path, group.def, all, limit)
+    return { total: seen.length, groupBy: options.groupBy, groupCount: groups.count, groups: groups.groups, ...(groups.truncated ? { truncated: true } : {}) }
   }
 
   /**
@@ -1296,7 +1379,12 @@ export class AgentTools {
    * object is in every group it has a value of (each of its tags).
    */
   private groups(objects: ObjectSummary[], path: string, def: PropertyDef | undefined, all: ObjectType[], limit: number) {
-    const context = { types: new Map(all.map((t) => [t.id, t])), today: this.captures.today(), timeZone: this.captures.timeZone }
+    // Formulas read through relations and tags as in a query; what agents may not see reads as missing.
+    const related = (id: Id) => {
+      const found = this.store.getObjectSummaries([id])[0]
+      return found && objects.some((o) => o.spaceId === found.spaceId) && this.visibleId(id) ? found : undefined
+    }
+    const context = { types: new Map(all.map((t) => [t.id, t])), today: this.captures.today(), timeZone: this.captures.timeZone, related }
     const buckets = new Map<string, ObjectSummary[]>()
     const none: ObjectSummary[] = []
     const ids = fieldKind(path, def, all) === 'ids'
@@ -1310,9 +1398,18 @@ export class AgentTools {
     if (def?.kind === 'select') keys = def.options.map((o) => o.id).filter((id) => buckets.has(id))
     else if (fieldKind(path, def, all) === 'date') keys.sort()
     else keys.sort((a, b) => buckets.get(b)!.length - buckets.get(a)!.length)
-    const out: { value: string | null; count: number; objects: ReturnType<AgentTools['summary']>[] }[] = keys.map((key) => ({ value: this.valueName(path, def, key, all), count: buckets.get(key)!.length, objects: buckets.get(key)!.slice(0, limit).map((o) => this.summary(o)) }))
-    if (none.length) out.push({ value: null, count: none.length, objects: none.slice(0, limit).map((o) => this.summary(o)) })
-    return out
+    // `limit` objects per group, at most MAX_GROUPS groups and MAX_GROUPED objects in all, so a
+    // field with a value per object (a title) does not list the whole space.
+    const entries = [...keys.map((key) => ({ key: key as string | null, objects: buckets.get(key)! })), ...(none.length ? [{ key: null, objects: none }] : [])]
+    let room = MAX_GROUPED
+    let truncated = entries.length > MAX_GROUPS
+    const groups = entries.slice(0, MAX_GROUPS).map(({ key, objects: members }) => {
+      const listed = members.slice(0, Math.min(limit, room))
+      room -= listed.length
+      if (listed.length < Math.min(limit, members.length)) truncated = true
+      return { value: key === null ? null : this.valueName(path, def, key, all), count: members.length, objects: listed.map((o) => this.summary(o)) }
+    })
+    return { count: entries.length, groups, truncated }
   }
 
   /** An id a field holds as agents name it: an option's label, a person, a tag's path, a type's or an object's title. */
@@ -1331,18 +1428,18 @@ export class AgentTools {
    * must name what exists, so the view shows what was meant; "me" and "today" ("today-7") are kept
    * as the variables the app resolves for whoever looks.
    */
-  private filterGroup(spaceId: Id, input: { where: AgentWhere[]; match?: 'all' | 'any' }, types: ObjectType[], all: ObjectType[], strict: boolean, depth = 0): FilterGroup {
+  private filterGroup(spaceId: Id, input: { where: AgentWhere[]; match?: 'all' | 'any' }, types: ObjectType[], all: ObjectType[], strict: boolean, keep?: KeptConditions, depth = 0): FilterGroup {
     // The app's filter editor nests groups two levels deep.
     if (strict && depth > 2) throw new AgentError('filter groups nest two levels deep at most, as in the app')
     return {
       kind: 'group',
       operator: input.match === 'any' ? 'or' : 'and',
-      items: input.where.map((item) => ('where' in item ? this.filterGroup(spaceId, item, types, all, strict, depth + 1) : this.condition(spaceId, item, types, all, strict))),
+      items: input.where.map((item) => ('where' in item ? this.filterGroup(spaceId, item, types, all, strict, keep, depth + 1) : this.condition(spaceId, item, types, all, strict, keep))),
     }
   }
 
-  private condition(spaceId: Id, input: AgentFilter, types: ObjectType[], all: ObjectType[], strict: boolean): Filter {
-    const { path, def } = resolveField(input.field, types, all)
+  private condition(spaceId: Id, input: AgentFilter, types: ObjectType[], all: ObjectType[], strict: boolean, keep?: KeptConditions): Filter {
+    const { path, def } = resolveField(input.field, types, all, strict)
     const inner = splitPath(path)?.field ?? path
     const kind = fieldKind(inner, def, all)
     if (strict) {
@@ -1350,12 +1447,14 @@ export class AgentTools {
       if (!OPERATORS[kind].includes(input.operator)) throw new AgentError(`${input.field}: "${input.operator}" does not apply to it (${OPERATORS[kind].join(', ')})`)
     }
     const filter: Filter = { kind: 'filter', field: path, operator: input.operator }
+    const values = Array.isArray(input.value) ? input.value : [input.value]
+    if (keep && values.includes(HIDDEN_VALUE)) return this.keptCondition(spaceId, input, path, inner, def, keep)
     if (UNARY_OPERATORS.includes(input.operator)) return filter
-    const value = this.filterValue(spaceId, input, inner, def, kind, strict)
+    const value = this.filterValue(spaceId, input, inner, def, kind, strict, all)
     return value ? { ...filter, value } : filter
   }
 
-  private filterValue(spaceId: Id, input: AgentFilter, inner: string, def: PropertyDef | undefined, kind: ReturnType<typeof fieldKind>, strict: boolean): FilterValue | undefined {
+  private filterValue(spaceId: Id, input: AgentFilter, inner: string, def: PropertyDef | undefined, kind: ReturnType<typeof fieldKind>, strict: boolean, all: ObjectType[]): FilterValue | undefined {
     const raw = input.value
     if (raw === undefined) {
       if (strict) throw new AgentError(`${input.field} ${input.operator}: give a value`)
@@ -1365,6 +1464,21 @@ export class AgentTools {
     if (person && typeof raw === 'string' && fold(raw) === 'me') return { kind: 'variable', name: 'me' }
     const today = kind === 'date' && typeof raw === 'string' ? /^today\s*([+-]\s*\d+)?$/i.exec(raw.trim()) : null
     if (today) return { kind: 'variable', name: 'today', ...(today[1] ? { offsetDays: Number(today[1].replace(/\s/g, '')) } : {}) }
+    // The other variables a view's filter editor offers: the page a view is embedded in ("parent",
+    // for related objects, tags and collections; "parent.createdAt" for dates), the current sprint.
+    if (strict && typeof raw === 'string') {
+      const word = raw.trim()
+      const objects = inner === 'tags' || inner === 'collections' || def?.kind === 'relation'
+      if (objects && fold(word) === 'parent') return { kind: 'variable', name: 'parent' }
+      if (def?.kind === 'relation' && fold(word) === 'current-sprint' && def.targetTypeIds.includes(builtinTypeId(spaceId, 'sprint'))) return { kind: 'variable', name: 'current-sprint' }
+      const parentField = kind === 'date' ? /^parent\.(.+)$/i.exec(word) : null
+      if (parentField) {
+        const name = parentField[1]!.trim()
+        const field = PARENT_DATE_FIELDS.find((f) => fold(f) === fold(name)) ?? all.flatMap((t) => t.properties).find((p) => p.kind === 'date' && (p.id === name || fold(p.name) === fold(name)))?.id
+        if (!field) throw new AgentError(`${input.field} ${input.operator}: the page has no date "${name}" (parent.createdAt, parent.updatedAt, parent.date or a date property)`)
+        return { kind: 'variable', name: 'parent', field }
+      }
+    }
     if (!strict) {
       const value = def?.kind === 'select' ? selectValue(def, raw) : person ? this.personValue(spaceId, raw) : raw
       return value === undefined ? undefined : { kind: 'literal', value }
@@ -2088,6 +2202,17 @@ export interface AgentFilterGroup {
 }
 export type AgentWhere = AgentFilter | AgentFilterGroup
 
+/** What agents read in place of a filter value hidden from them (and send back to keep it). */
+export const HIDDEN_VALUE = '(hidden)'
+/** Saved conditions with values hidden from agents, while an update matches them to what was sent. */
+type KeptConditions = { filter: Filter; shape: string[]; chain: string; used: boolean; placed?: Filter }[]
+const KEEP_GROUPS = `this view's filter has conditions on something hidden from agents ("${HIDDEN_VALUE}" in list_views): keep each in the group it is in, at that group's place, and keep the all/any of that group and of the groups around it. Nothing was saved`
+
+/** Each condition of a filter, with where it sits: the place and all/any of every group around it. */
+function groupChains(group: FilterGroup, each: (item: Filter, chain: string) => void, chain: string = group.operator) {
+  group.items.forEach((item, i) => (item.kind === 'group' ? groupChains(item, each, `${chain}/${i}:${item.operator}`) : each(item, chain)))
+}
+
 /** The layouts the app's view menus offer (`embed` is only what Capacities imports bring). */
 export const AGENT_VIEW_LAYOUTS = ['list', 'grid', 'wall', 'gallery', 'table', 'kanban'] as const
 
@@ -2124,6 +2249,10 @@ export interface AgentViewInput {
   openIn?: string | null
 }
 
+/** A grouped query lists at most this many groups, and this many objects in all. */
+const MAX_GROUPS = 100
+const MAX_GROUPED = 500
+
 /** Property kinds a view sorts and groups by, as its menus offer. */
 const SORT_KINDS: PropertyDef['kind'][] = ['date', 'number', 'text', 'select', 'formula']
 const GROUP_KINDS: PropertyDef['kind'][] = ['select', 'relation', 'person', 'date']
@@ -2141,29 +2270,39 @@ function fieldName(path: string, all: ObjectType[]): string {
 }
 
 /** A filter variable as agents write it: "me", "today", "today-7", "parent"… */
-function variableName(value: Extract<FilterValue, { kind: 'variable' }>): string {
+function variableName(value: Extract<FilterValue, { kind: 'variable' }>, all: ObjectType[]): string {
   if (value.name === 'today') return value.offsetDays ? `today${value.offsetDays > 0 ? '+' : ''}${value.offsetDays}` : 'today'
-  return value.field ? `${value.name}.${value.field}` : value.name
+  return value.field ? `${value.name}.${fieldName(value.field, all)}` : value.name
 }
 
-const BUILT_IN_FIELDS = ['title', 'tags', 'collections', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy', 'createdVia', 'updatedVia', 'date', 'type']
+/** Dates of the page a view is embedded in that a "parent.…" filter value reads. */
+const PARENT_DATE_FIELDS = ['createdAt', 'updatedAt', 'date']
 
-/** A query field path from names: a property of `types`, or "Relation.Field" through a relation. */
-function resolveField(name: string, types: ObjectType[], all: ObjectType[]): { path: string; def?: PropertyDef } {
+const BUILT_IN_FIELDS = ['title', 'tags', 'collections', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy', 'createdVia', 'updatedVia', 'date', 'type', 'host']
+
+/**
+ * A query field path from names: a property of `types`, or "Relation.Field" through a relation.
+ * `strict` (saved views): only what the app's filter menu offers, where a relation to any type
+ * reaches the built-in fields alone (the query tool reaches every type's properties through it).
+ */
+function resolveField(name: string, types: ObjectType[], all: ObjectType[], strict = false): { path: string; def?: PropertyDef } {
   const find = (among: ObjectType[], wanted: string) =>
     among.flatMap((t) => t.properties).find((p) => p.id === wanted) ?? among.flatMap((t) => t.properties).find((p) => fold(p.name) === fold(wanted))
+  // Only weblinks have a website: the filter menu offers "host" for them alone.
+  const offered = (field: string | undefined, among: ObjectType[]) => !!field && (field !== 'host' || !strict || among.some((t) => t.system === 'weblink'))
   const builtIn = BUILT_IN_FIELDS.find((f) => fold(f) === fold(name))
-  if (builtIn) return { path: builtIn }
+  if (offered(builtIn, types)) return { path: builtIn! }
   const direct = find(types, name)
   if (direct) return { path: direct.id, def: direct }
   const dot = name.indexOf('.')
   if (dot > 0) {
     const relation = find(types, name.slice(0, dot))
     if (relation?.kind === 'relation') {
-      const targets = relation.targetTypeIds.length ? all.filter((t) => relation.targetTypeIds.includes(t.id)) : all
+      const named = all.filter((t) => relation.targetTypeIds.includes(t.id))
+      const targets = strict ? named : relation.targetTypeIds.length ? named : all
       const rest = name.slice(dot + 1)
       const inner = BUILT_IN_FIELDS.find((f) => fold(f) === fold(rest))
-      if (inner) return { path: `${relation.id}.${inner}` }
+      if (offered(inner, targets)) return { path: `${relation.id}.${inner}` }
       const def = find(targets, rest)
       if (def) return { path: `${relation.id}.${def.id}`, def }
     }

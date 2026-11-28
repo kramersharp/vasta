@@ -227,7 +227,7 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
     'create_view',
     {
       title: 'Create a view',
-      description: 'A new saved view on a type (a tab on its page): a layout, a filter, one sort, a grouping, table columns, card settings. Fields are property names or built-in fields, values option labels, tag paths, titles, usernames; "me" and "today" ("today-7") stay variables. Anything the app could not show is refused. Ask the user first.',
+      description: 'A new saved view on a type (a tab on its page): a layout, a filter, one sort, a grouping, table columns, card settings. Fields are property names or built-in fields, values option labels, tag paths, titles, usernames; "me", "today" ("today-7"), "parent" (the page the view is embedded in; "parent.createdAt" for dates) and "current-sprint" stay variables. Anything the app could not show is refused. Ask the user first.',
       inputSchema: { space, type: z.string().describe('The type, by name or id'), name: z.string(), ...viewShape },
       annotations: WRITE,
     },
@@ -238,7 +238,7 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
     'update_view',
     {
       title: 'Change a view',
-      description: 'Change a saved view of a type (by id or name) or a Query object’s view: what is left out stays. Agents do not delete views (that is the user’s, in the app). Ask the user first.',
+      description: 'Change a saved view of a type (by id or name) or a Query object’s view: what is left out stays. Agents do not delete views (that is the user’s, in the app). A condition whose value reads "(hidden)" in list_views is on something hidden from you: send it back unchanged, in the same group and place, with the same match around it; it cannot be changed or removed. Ask the user first.',
       inputSchema: { ...viewTarget, view: z.string().optional().describe('A type’s view, by id or name'), name: z.string().optional().describe('A new name (a query: its title)'), ...viewShape },
       annotations: { ...WRITE, idempotentHint: true },
     },
@@ -403,7 +403,7 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
         where,
         match,
         sort: z.array(z.object({ field: z.string(), direction: z.enum(['asc', 'desc']).optional() })).optional(),
-        groupBy: z.string().optional().describe('A field to group the results by (a select, tags, a relation, a person, a date…): groups of objects by its values, objects without one last'),
+        groupBy: z.string().optional().describe('A field to group the results by (a select, tags, a relation, a person, a date…): groups of objects by its values, objects without one last; limit is per group, with at most 100 groups and 500 objects in all (truncated: true when cut)'),
         limit: z.number().int().min(1).max(500).optional().describe('Most objects (in each group, when grouped)'),
       },
       annotations: READ,

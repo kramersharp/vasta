@@ -12,9 +12,14 @@ GitHub release page.
   type's views or a Query object's view (`list_views`), make new ones (`create_view`) and change
   them (`update_view`): layout, filters with nested and/or groups, sort, grouping, table columns
   and card settings, with properties by name. Anything the app could not show is refused with the
-  reason; read-only and hidden spaces are respected, and agents never delete views.
+  reason; read-only and hidden spaces are respected, and agents never delete views. A filter value on
+  an object or tag hidden from agents reads "(hidden)" and is kept as the user saved it, with the
+  groups around it. Filters keep the app's `parent` and `current-sprint` variables, and take a
+  weblink's `host`; through a relation to any type they offer the built-in fields only, as in the
+  app's filter menu.
 - **`query` for agents groups and nests.** It takes `groupBy` (results in groups by a field's
-  values) and and/or groups of conditions, like the app's filter editor.
+  values, at most 100 groups and 500 objects) and and/or groups of conditions, like the app's
+  filter editor.
 
 ## 0.14.0 (2026-11-24)
 
