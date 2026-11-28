@@ -48,9 +48,9 @@ tombstones: nobody is a member any more, and the space leaves every device's lis
 ### Clocks
 
 An HLC is `<ISO time>-<counter, 4 hex>-<node id>`, e.g.
-`2026-10-19T03:12:45.120Z-0002-server-1a2b3c4d`, and sorts as text. `HybridClock.tick(now)` stamps
-local writes, `receive(remote, now)` takes remote ones (refusing HLCs more than 24 h ahead:
-`MAX_CLOCK_DRIFT_MS`). The server's node id is `server-<8 hex>` (`meta` `sync.node`); a browser's is
+`2026-10-19T03:12:45.120Z-0002-server-1a2b3c4d`, and sorts as text. `HybridClock.tickAfter(stored, now)`
+stamps a local write after the HLCs of the row it changes, `check(remote, now)` refuses remote HLCs
+more than 24 h ahead (`MAX_CLOCK_DRIFT_MS`), and `receive(remote, now)` would merge one into the clock. The server's node id is `server-<8 hex>` (`meta` `sync.node`); a browser's is
 `web-<8 hex>`.
 
 ### Fields
@@ -121,8 +121,9 @@ over HTTP). A text update is refused when it does not decode, is larger than 8 M
 changes the server never received (`pull first`). Otherwise every field whose HLC is newer than
 the stored one is taken; `lost` names the others, whose newer values come with the next pull. A
 push applies exactly what it carries: cascades (a type's objects going to the trash with it) are
-the device's job, and its store does them locally. The server's clock takes the HLCs of a change
-only once the change is written (`check` first, `receive` after), so a refused change never moves it.
+the device's job, and its store does them locally. The server checks a change's HLCs (`check`) but
+its clock does not take them: the row keeps them, and a later write over that row is stamped after
+them (`tickAfter`). A device far ahead, or a refused change, moves no other row's clock.
 
 **`POST /api/sync/text`** `{ "protocol": 2, "objects": { "<id>": "<state vector, base64; empty for
 all of it>" } }` (at most 1000) → `{ "protocol": 2, "objects": { "<id>": "<update, base64>" } }`:

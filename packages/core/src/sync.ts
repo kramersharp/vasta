@@ -89,6 +89,19 @@ export class HybridClock {
     return parsed
   }
 
+  /**
+   * A new HLC for a local write over a row: after every HLC the row holds, so the write wins over
+   * them, but without moving the clock past its own time for other rows (a row stamped far ahead
+   * by a device keeps that to itself).
+   */
+  tickAfter(stored: Hlc[], now = Date.now()): Hlc {
+    const local = this.tick(now)
+    const latest = stored.filter(isHlc).sort().at(-1)
+    if (!latest || latest < local) return local
+    const parsed = parseHlc(latest)!
+    return parsed.counter < MAX_COUNTER ? formatHlc(parsed.time, parsed.counter + 1, this.node) : formatHlc(parsed.time + 1, 0, this.node)
+  }
+
   /** Move past an HLC already stored locally (no drift check), so the next tick sorts after it. */
   observe(stored: Hlc) {
     const parsed = parseHlc(stored)
