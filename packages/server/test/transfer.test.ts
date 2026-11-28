@@ -231,6 +231,16 @@ describe('moving notes to another server', () => {
     expect((await eve('/api/import', json({ rows: [{ table: 'objects', id: fresh.id, spaceId: mine.id, rev: 1, clock: {}, record: fresh }, rows[1]] }))).status).toBe(409)
     expect(remote.store.getObject(fresh.id)).toBeUndefined()
 
+    // Ids made for their space (built-in types, daily notes) cannot be taken first in another.
+    const food = { id: builtinTypeId(theirs.id, 'food'), spaceId: mine.id, name: 'Food', pluralName: 'Foods', properties: [], views: [], createdAt: at, updatedAt: at }
+    const day = { ...object, id: `daily-${theirs.id}-2026-12-01`, spaceId: mine.id, typeId: builtinTypeId(mine.id, 'daily-note') }
+    for (const row of [{ table: 'types', id: food.id, record: food }, { table: 'objects', id: day.id, record: day }]) {
+      const answer = await eve('/api/import', json({ rows: [{ ...row, spaceId: mine.id, rev: 1, clock: {} }] }))
+      expect([answer.status, await answer.json()]).toEqual([409, { error: 'this id belongs to another space' }])
+    }
+    expect(remote.store.getType(food.id)).toBeUndefined()
+    expect(remote.store.getObject(day.id)).toBeUndefined()
+
     // The store itself never moves a row to another space.
     expect(() => remote.store.putObject({ ...object, spaceId: mine.id })).toThrow('a row cannot move to another space')
     expect(() => remote.store.putType({ ...type, spaceId: mine.id })).toThrow('a row cannot move to another space')

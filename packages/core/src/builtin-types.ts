@@ -228,6 +228,19 @@ export function builtinTypeKey(spaceId: Id, typeId: Id): SystemTypeKey | undefin
   return (Object.keys(specs) as SystemTypeKey[]).find((key) => builtinTypeId(spaceId, key) === typeId)
 }
 
+/**
+ * The space an id was made for, when it is derived from one: a built-in type's (`<key>:<space>`)
+ * or a daily note's (`daily-<space>-<day>`, operations.ts). Such a row belongs in that space only.
+ */
+export function derivedSpaceId(table: string, id: Id): Id | undefined {
+  if (table === 'types') {
+    const key = (Object.keys(specs) as SystemTypeKey[]).find((k) => id.startsWith(`${k}:`))
+    return key ? id.slice(key.length + 1) : undefined
+  }
+  if (table === 'objects') return /^daily-(.+)-\d{4}-\d{2}-\d{2}$/.exec(id)?.[1]
+  return undefined
+}
+
 export function createBuiltinTypes(spaceId: Id, now: IsoDateTime, keys: SystemTypeKey[] = systemTypeKeys): ObjectType[] {
   return keys.map((key) => {
     const spec = specs[key]

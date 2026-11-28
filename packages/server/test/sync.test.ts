@@ -374,6 +374,43 @@ describe('sync', () => {
     expect(a.get('objects', elsewhere.id)?.title).toBe('Private')
   })
 
+  it('refuses ids made for another space, and brings back only daily notes purged from the same space', async () => {
+    const { store, a } = setup()
+    const at = new Date().toISOString()
+    const hlc = formatHlc(Date.now(), 0, 'phone')
+    const note = (id: string, spaceId: string) => ({ id, spaceId, typeId: builtinTypeId(spaceId, 'daily-note'), title: '', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, createdAt: at, updatedAt: at })
+    store.putObject(note('daily-other-2026-11-01', 'other'))
+    store.purgeObject('daily-other-2026-11-01')
+    store.putObject(note('daily-s-2026-11-02', 's'))
+    store.purgeObject('daily-s-2026-11-02')
+    const daily = (id: string) => ({ table: 'objects' as const, id, spaceId: 's', fields: { typeId: { value: builtinTypeId('s', 'daily-note'), hlc }, title: { value: '', hlc } } })
+    a.outbox = [
+      { table: 'types', id: builtinTypeId('other', 'food'), spaceId: 's', fields: { name: { value: 'Food', hlc } } },
+      daily('daily-other-2026-12-01'),
+      daily('daily-other-2026-11-01'),
+      daily('daily-s-2026-11-02'),
+    ]
+    expect((await a.push()).changes.map((c) => c.error)).toEqual(['this id belongs to another space', 'this id belongs to another space', 'deleted for good', undefined])
+    expect(store.getType(builtinTypeId('other', 'food'))).toBeUndefined()
+    expect(store.getObject('daily-other-2026-12-01')).toBeUndefined()
+    expect(store.isTombstoned('objects', 'daily-other-2026-11-01')).toBe(true)
+    expect(store.getObject('daily-s-2026-11-02')?.spaceId).toBe('s')
+  })
+
+  it('keeps a tombstone of another space when a row with its id is written', () => {
+    const { store } = setup()
+    const at = new Date().toISOString()
+    const object = { id: 'gone', spaceId: 'other', typeId: builtinTypeId('other', 'page'), title: '', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, createdAt: at, updatedAt: at }
+    store.putObject(object)
+    store.purgeObject('gone')
+    store.putObject({ ...object, spaceId: 's', typeId: builtinTypeId('s', 'page') })
+    expect(store.tombstoneSpaceId('objects', 'gone')).toBe('other')
+    store.putType({ id: 'gone-type', spaceId: 'other', name: 'T', pluralName: 'T', properties: [], views: [], createdAt: at, updatedAt: at })
+    store.purgeType('gone-type')
+    store.putType({ id: 'gone-type', spaceId: 's', name: 'T', pluralName: 'T', properties: [], views: [], createdAt: at, updatedAt: at })
+    expect(store.tombstoneSpaceId('types', 'gone-type')).toBe('other')
+  })
+
   it('keeps the clock of refused changes out of the server clock', async () => {
     const { store, app, user, a, page } = setup()
     const elsewhere = await createPage(asUser(app, store, { username: 'partner', spaces: ['other'] }).request, builtinTypeId('other', 'page'), 'Private')

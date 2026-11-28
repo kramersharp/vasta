@@ -166,7 +166,7 @@ function merge(store: NodeStore, spaceIds: Set<Id>, change: SyncChange, now: () 
     if (table === 'spaces' || table === 'calendar_sources') throw new Refused(`create ${table === 'spaces' ? 'spaces' : 'calendar subscriptions'} over HTTP`)
     // A daily note's id is derived from its day (dailyNoteId): a device that wrote that day offline
     // brings it back after a purge rather than losing what it wrote.
-    if (store.isTombstoned(table, id) && !(table === 'objects' && id.startsWith('daily-'))) throw new Refused('deleted for good')
+    if (store.isTombstoned(table, id) && !(table === 'objects' && id.startsWith('daily-') && store.tombstoneSpaceId(table, id) === change.spaceId)) throw new Refused('deleted for good')
     if (typeof change.spaceId !== 'string' || !spaceIds.has(change.spaceId)) throw new Refused('not found')
   }
 

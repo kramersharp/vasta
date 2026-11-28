@@ -6,7 +6,7 @@ import { contentOfText } from './board.ts'
 import { ACTIVITY_MERGE_MS, DEFAULT_ACTIVITY_RETENTION_DAYS, activityChanges, type ActivityEntry } from './activity.ts'
 import { blockIds, nodeAt, setBlockId } from './blocks.ts'
 import { WriteRefused, commentAuthorshipProblem } from './comments.ts'
-import { CAPACITIES_TASK_STATUS, SOURCE_PROPERTY_ID, builtinTypeId } from './builtin-types.ts'
+import { CAPACITIES_TASK_STATUS, SOURCE_PROPERTY_ID, builtinTypeId, derivedSpaceId } from './builtin-types.ts'
 import { docToPlainText, objectLinks, withoutQuoteHighlight } from './doc.ts'
 import type {
   Backlink,
@@ -424,6 +424,8 @@ export class Store {
   private syncStamp<T extends SyncTable>(table: T, spaceId: Id, before: SyncRow<T> | undefined, after: SyncRecords[T], clock?: FieldClock) {
     // A row stays in its space: who may write it is decided by the space it is in.
     if (before && before.spaceId !== spaceId) throw new WriteRefused('a row cannot move to another space')
+    const madeFor = derivedSpaceId(table, after.id)
+    if (madeFor !== undefined && madeFor !== spaceId) throw new WriteRefused('this id belongs to another space')
     let next = clock
     if (!next) {
       for (const hlc of Object.values(before?.clock ?? {})) this.clock.observe(hlc)
@@ -553,7 +555,7 @@ export class Store {
           json(type.icon), type.color ?? null, json(type.properties), json(type.views), type.openIn ?? null, json(type.rules), type.createdAt, type.updatedAt,
           type.deletedAt ?? null, stamp.rev, stamp.clock
         )
-      this.db.prepare("DELETE FROM sync_tombstones WHERE kind = 'types' AND id = ?").run(type.id)
+      this.db.prepare("DELETE FROM sync_tombstones WHERE kind = 'types' AND id = ? AND space_id = ?").run(type.id, type.spaceId)
     })
   }
 
@@ -765,7 +767,7 @@ export class Store {
         json(object.query), json(object.media), json(object.template), object.createdAt, object.updatedAt, object.deletedAt ?? null,
         object.createdBy ?? null, object.updatedBy ?? null, object.createdVia ?? null, object.updatedVia ?? null, stamp.rev, stamp.clock
       )
-    this.db.prepare("DELETE FROM sync_tombstones WHERE kind = 'objects' AND id = ?").run(object.id)
+    this.db.prepare("DELETE FROM sync_tombstones WHERE kind = 'objects' AND id = ? AND space_id = ?").run(object.id, object.spaceId)
   }
 
   /** The rich text after a write, and the object's Y.Doc when the text changed (to save). */
@@ -1315,7 +1317,7 @@ export class Store {
         )
         .run(source.id, source.spaceId, source.name, source.url, source.color ?? null, source.username ?? null, source.enabled ? 1 : 0, source.createdAt, stamp.rev, stamp.clock)
       if (password !== undefined) this.db.prepare('UPDATE calendar_sources SET password = ? WHERE id = ?').run(password, source.id)
-      this.db.prepare("DELETE FROM sync_tombstones WHERE kind = 'calendar_sources' AND id = ?").run(source.id)
+      this.db.prepare("DELETE FROM sync_tombstones WHERE kind = 'calendar_sources' AND id = ? AND space_id = ?").run(source.id, source.spaceId)
     })
   }
 

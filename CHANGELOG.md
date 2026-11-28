@@ -8,8 +8,8 @@ GitHub release page.
 
 ### Fixed
 
-- **Import checks the ids of moved notes.** Rows whose ids already belong to another space are
-  refused, and a stored row never changes space.
+- **Import and sync check the ids of rows.** Rows whose ids already belong to another space, or
+  were made for one (built-in types, daily notes), are refused, and a stored row never changes space.
 - **Import takes only the files its notes use.** The server accepts a file sent to an import only
   when that import asked for it.
 - **Sync keeps refused changes out of the server's clock.** A change the server refuses no longer
