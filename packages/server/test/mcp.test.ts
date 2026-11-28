@@ -253,6 +253,93 @@ describe('MCP endpoint', () => {
     await expect(call('query', { where: [{ field: 'pages', operator: 'is', value: 1 }] })).rejects.toThrow('unknown field "pages"')
   })
 
+  it('returns field values with each object, as get_object gives them', async () => {
+    const { call } = await setup()
+    await call('create_type', {
+      name: 'Asset',
+      properties: [
+        { name: 'Key', kind: 'text' },
+        { name: 'Status', kind: 'select', options: ['Active', 'Retired'] },
+        { name: 'Bought', kind: 'date' },
+        { name: 'Managed', kind: 'checkbox' },
+        { name: 'Manual', kind: 'relation', to: ['Book'] },
+      ],
+    })
+    const made = await call('create_object', {
+      type: 'Asset',
+      title: 'Laptop',
+      tags: ['hardware/mac'],
+      markdown: 'Bought **used**.',
+      properties: { Key: 'A-1', Status: 'Active', Bought: '2026-10-01', Managed: true, Manual: 'Field guide' },
+    })
+    await call('create_object', { type: 'Asset', title: 'Printer', properties: { Key: 'A-2' } })
+    const plain = await call('query', { types: ['Asset'], sort: [{ field: 'Key' }] })
+    // Without fields, objects are as before.
+    expect(Object.keys(plain.objects[0]).sort()).toEqual(['id', 'title', 'type', 'updatedAt', 'url', ...(plain.objects[0].preview ? ['preview'] : [])].sort())
+    const result = await call('query', { types: ['Asset'], sort: [{ field: 'Key' }], fields: ['key', 'Status', 'Bought', 'Managed', 'Manual', 'tags', 'Notes', 'createdBy'] })
+    expect(result.total).toBe(2)
+    const laptop = await call('get_object', { id: made.id })
+    expect(result.objects[0]).toMatchObject({ id: made.id, title: 'Laptop', tags: ['hardware/mac'], createdBy: 'arie (arie)', properties: laptop.properties, text: laptop.text })
+    expect(result.objects[0].properties).toEqual({ Key: 'A-1', Status: 'Active', Bought: '2026-10-01', Managed: true, Manual: [{ id: expect.any(String), title: 'Field guide' }] })
+    expect(result.objects[0].text).toEqual({ Notes: 'Bought **used**.' })
+    expect(result.objects[1]).toMatchObject({ title: 'Printer', properties: { Key: 'A-2' } })
+    expect(result.objects[1].tags).toBeUndefined()
+    await expect(call('query', { types: ['Asset'], fields: ['Key', 'Serial'] })).rejects.toThrow(/unknown field "Serial" \(fields: .*tags.*Key, Status/)
+    // A property of another type is not one of these objects' fields.
+    await expect(call('query', { types: ['Asset'], fields: ['Rating'] })).rejects.toThrow('unknown field "Rating"')
+  })
+
+  it('pages through a query with offset, each object once', async () => {
+    const { call } = await setup()
+    for (let i = 0; i < 7; i++) await call('create_object', { type: 'Book', title: `Book ${i}` })
+    const seen: string[] = []
+    let offset: number | undefined = 0
+    let pages = 0
+    while (offset !== undefined) {
+      const page: { total: number; objects: { title: string }[]; nextOffset?: number } = await call('query', { types: ['Book'], sort: [{ field: 'title' }], limit: 3, offset })
+      expect(page.total).toBe(7)
+      seen.push(...page.objects.map((o) => o.title))
+      offset = page.nextOffset
+      pages++
+    }
+    expect(pages).toBe(3)
+    expect(seen).toEqual(['Book 0', 'Book 1', 'Book 2', 'Book 3', 'Book 4', 'Book 5', 'Book 6'])
+    const last = await call('query', { types: ['Book'], sort: [{ field: 'title' }], limit: 3, offset: 6 })
+    expect(last).toMatchObject({ total: 7, offset: 6 })
+    expect(last.nextOffset).toBeUndefined()
+    expect((await call('query', { types: ['Book'], offset: 50 })).objects).toEqual([])
+  })
+
+  it('keeps hidden, trashed and related hidden objects out of query fields and pages', async () => {
+    const { store, call, app } = await setup()
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    const secret = await call('create_object', { type: 'Page', title: 'Diagnosis', tags: ['health'] })
+    const shown = await call('create_object', { type: 'Book', title: 'Shown', properties: { Author: 'Ana' } })
+    const linked = await call('create_object', { type: 'Book', title: 'Linked' })
+    await call('update_object', { id: linked.id, properties: { Author: 'Diagnosis' } })
+    const gone = await call('create_object', { type: 'Book', title: 'Gone' })
+    await call('trash_object', { id: gone.id })
+    const healthTag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'health')!
+    await owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hiddenTagIds: [healthTag.id] }) })
+    // The relation to the hidden page is left out, as get_object leaves it out.
+    expect((await call('get_object', { id: linked.id })).properties).toEqual({ Author: [] })
+    const all: { title: string; properties?: Record<string, unknown> }[] = []
+    for (let offset: number | undefined = 0; offset !== undefined; ) {
+      const page: { objects: typeof all; nextOffset?: number } = await call('query', { sort: [{ field: 'title' }], limit: 1, offset, fields: ['Author', 'tags'] })
+      all.push(...page.objects)
+      offset = page.nextOffset
+    }
+    const titles = all.map((o) => o.title)
+    expect(new Set(titles).size).toBe(titles.length)
+    expect(titles.length).toBe((await call('query', {})).total)
+    expect(titles).not.toContain('Diagnosis')
+    expect(titles).not.toContain('Gone')
+    expect(all.find((o) => o.title === 'Linked')!.properties).toEqual({ Author: [] })
+    expect(all.find((o) => o.title === 'Shown')!.properties).toEqual({ Author: [{ id: expect.any(String), title: 'Ana' }] })
+    expect((await call('query', { types: ['Page'], fields: ['tags'] })).objects.map((o: { id: string }) => o.id)).not.toContain(secret.id)
+    expect(shown.id).toBeTruthy()
+  })
+
   it('keeps out objects of other spaces and tokens without the api scope', async () => {
     const { call, store, app, connect } = await setup()
     const other = store.putObject({ id: 'secret', spaceId: 'x', typeId: store.listTypes('x').find((t) => t.system === 'page')!.id, title: 'Secret', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, createdAt: AT, updatedAt: AT })

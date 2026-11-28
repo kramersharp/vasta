@@ -3,7 +3,7 @@
 // (@vasta/core/markdown). Every write goes through the store and the change feed like the HTTP
 // routes, so open apps and synced devices see it. See docs/agents.md.
 import { randomUUID } from 'node:crypto'
-import type { ColorName, DateValue, Doc, Filter, FilterOperator, FormulaValue, Icon, Id, ObjectRecord, ObjectSummary, ObjectType, PropertyDef, PropertyValue, QueryDef, User } from '@vasta/core'
+import type { ColorName, DateValue, Doc, Filter, FilterOperator, FormulaSubject, FormulaValue, Icon, Id, ObjectRecord, ObjectSummary, ObjectType, PropertyDef, PropertyValue, QueryDef, User } from '@vasta/core'
 import {
   BODY_PROPERTY_ID,
   SOURCE_PROPERTY_ID,
@@ -671,14 +671,17 @@ export class AgentTools {
     return this.getObject(id)
   }
 
-  getObject(id: Id) {
-    const object = this.object(id)
-    const type = this.store.getType(object.typeId)
+  /**
+   * Property values of an object in words, as get_object and query's `fields` return them:
+   * relations as { id, title } (those agents may see), people as "Name (username)", options by
+   * label, formulas computed; rich-text fields as Markdown in `text` (read from `content`, which
+   * a summary leaves out). Empty values are left out.
+   */
+  private propertyValues(object: FormulaSubject & { content?: ObjectRecord['content'] }, defs: PropertyDef[], types: Map<Id, ObjectType>) {
     const titles = (ids: Id[]) => ids.filter(this.visibleId).map((i) => ({ id: i, title: this.titleOf(i) ?? '' }))
     const properties: Record<string, unknown> = {}
     const text: Record<string, string> = {}
-    const types = new Map(this.store.listTypes(object.spaceId).map((t) => [t.id, t]))
-    for (const def of type?.properties ?? []) {
+    for (const def of defs) {
       if (def.kind === 'formula') {
         const related = (id: Id) => this.store.getObjectSummaries([id]).find((o) => o.spaceId === object.spaceId)
         const value = evaluateFormula(object, def, { types, related, personName: (id) => this.store.getUser(id)?.name, ...this.context() })
@@ -686,13 +689,26 @@ export class AgentTools {
         continue
       }
       if (def.kind === 'rich-text') {
-        const markdown = docToMarkdown(object.content[def.id], { titleOf: this.titleOf })
+        const markdown = docToMarkdown(object.content?.[def.id], { titleOf: this.titleOf })
         if (markdown.trim()) text[def.name] = markdown
         continue
       }
       const value = object.props[def.id]
       if (value) properties[def.name] = valueOf(def, value, titles, this.personName)
     }
+    return { properties, text }
+  }
+
+  /** An object's tags as paths ("recipe/breakfast"), as get_object lists them. */
+  private tagPaths(object: Pick<ObjectSummary, 'tagIds'>) {
+    return object.tagIds.map((id) => tagPath(id, (at) => this.store.getObjectSummaries([at])[0]))
+  }
+
+  getObject(id: Id) {
+    const object = this.object(id)
+    const type = this.store.getType(object.typeId)
+    const types = new Map(this.store.listTypes(object.spaceId).map((t) => [t.id, t]))
+    const { properties, text } = this.propertyValues(object, type?.properties ?? [], types)
     const backlinks = this.store
       .backlinks(object.id)
       .filter((b) => this.options.accounts.canUse(this.options.user.id, b.object.spaceId) && !b.object.deletedAt && this.visible(b.object))
@@ -725,7 +741,7 @@ export class AgentTools {
       ...(space?.agents?.context?.includes(object.id) ? { agentContext: true } : {}),
       ...(missing.length ? { missing } : {}),
       ...(object.date ? { date: dateText(object.date) } : {}),
-      ...(object.tagIds.length ? { tags: object.tagIds.map((id) => tagPath(id, (at) => this.store.getObjectSummaries([at])[0])) } : {}),
+      ...(object.tagIds.length ? { tags: this.tagPaths(object) } : {}),
       ...(object.media?.url ? { link: object.media.url } : {}),
       ...(Object.keys(properties).length ? { properties } : {}),
       ...(commentsOf(object).length ? { comments: commentsOf(object).map((c) => ({ by: this.personName(c.author), at: c.at, text: c.text })) } : {}),
@@ -1005,8 +1021,13 @@ export class AgentTools {
    * in the app. Fields are property names (or ids), a relation's field as "Author.Country", or
    * built-in fields: title, tags, createdAt, updatedAt, createdBy, updatedBy, date, type. Select values
    * are option labels; people are usernames or names ("me": the user).
+   *
+   * `fields`: property names (or ids) and built-in fields whose values come with each object, as
+   * get_object gives them, so a list is read in one call instead of one get_object per object.
+   * `offset` pages: `nextOffset` is there while more objects follow. Pages are slices of the same
+   * sorted result, so sort on something that does not change while paging (title, a key).
    */
-  query(options: { space?: string; types?: string[]; where?: AgentFilter[]; match?: 'all' | 'any'; sort?: { field: string; direction?: 'asc' | 'desc' }[]; limit?: number } = {}) {
+  query(options: { space?: string; types?: string[]; where?: AgentFilter[]; match?: 'all' | 'any'; sort?: { field: string; direction?: 'asc' | 'desc' }[]; limit?: number; offset?: number; fields?: string[] } = {}) {
     const space = this.space(options.space)
     const types = (options.types ?? []).map((t) => this.type(space.id, t))
     const all = this.store.listTypes(space.id).filter((t) => !t.deletedAt)
@@ -1029,10 +1050,91 @@ export class AgentTools {
         : {}),
       ...(options.sort?.length ? { sort: options.sort.map((r) => ({ field: field(r.field).path, direction: r.direction ?? 'asc' })) } : {}),
     }
+    // Checked before the query runs: an unknown field is refused at once.
+    const values = options.fields?.length ? this.fieldReader(options.fields, types.length ? types : all, space.id) : undefined
     const rows = querySpace(this.store, space.id, { query, today: this.captures.today(), timeZone: this.captures.timeZone, me: this.options.user.id, people: this.store.people(space.id) }, this.options.now())
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500)
+    const offset = Math.max(Math.floor(options.offset ?? 0), 0)
     const seen = rows.filter((o) => this.visible(o))
-    return { total: seen.length, objects: seen.slice(0, limit).map((o) => this.summary(o)) }
+    const page = seen.slice(offset, offset + limit)
+    return {
+      total: seen.length,
+      ...(offset ? { offset } : {}),
+      objects: page.map((o) => ({ ...this.summary(o), ...values?.(o) })),
+      ...(offset + page.length < seen.length ? { nextOffset: offset + page.length } : {}),
+    }
+  }
+
+  /**
+   * What query's `fields` adds to each object: built-in fields under get_object's names, the
+   * properties of the object's own type named so in `properties` (rich text in `text`). A name
+   * that is neither a built-in nor a property of `types` is refused, listing the valid ones.
+   */
+  private fieldReader(names: string[], types: ObjectType[], spaceId: Id) {
+    const builtIns: string[] = []
+    const wanted: string[] = []
+    for (const name of names) {
+      const builtIn = QUERY_VALUE_FIELDS.find((f) => fold(f) === fold(name))
+      if (builtIn) builtIns.push(builtIn)
+      else if (types.some((t) => t.properties.some((p) => p.id === name || fold(p.name) === fold(name)))) wanted.push(name)
+      else {
+        const names = [...new Set(types.flatMap((t) => t.properties.map((p) => p.name)))]
+        throw new AgentError(`unknown field "${name}" (fields: ${[...QUERY_VALUE_FIELDS, ...names].join(', ')})`)
+      }
+    }
+    const typesById = new Map(this.store.listTypes(spaceId).map((t) => [t.id, t]))
+    // Per type: the properties asked for, found by id or name on that type.
+    const defsOf = new Map<Id, PropertyDef[]>()
+    const defs = (typeId: Id) => {
+      let found = defsOf.get(typeId)
+      if (!found) {
+        const properties = typesById.get(typeId)?.properties ?? []
+        found = properties.filter((p) => wanted.some((w) => p.id === w || fold(p.name) === fold(w)))
+        defsOf.set(typeId, found)
+      }
+      return found
+    }
+    return (object: ObjectSummary) => {
+      const out: Record<string, unknown> = {}
+      for (const field of builtIns) {
+        switch (field) {
+          case 'tags':
+            if (object.tagIds.length) out.tags = this.tagPaths(object)
+            break
+          case 'createdBy':
+          case 'updatedBy':
+            if (object[field]) out[field] = this.personName(object[field])
+            break
+          case 'createdVia':
+          case 'updatedVia':
+          case 'createdAt':
+            if (object[field]) out[field] = object[field]
+            break
+          case 'coverUrl':
+            out.coverUrl = object.coverUrl ?? null
+            break
+          case 'icon':
+            out.icon = object.icon?.value ?? null
+            break
+          case 'color':
+            out.color = object.color ?? null
+            break
+          case 'link':
+            if (object.media?.url) out.link = object.media.url
+            break
+          // title, type, updatedAt and date are in every object already.
+        }
+      }
+      const asked = defs(object.typeId)
+      if (asked.length) {
+        // Rich text lives in the object's content, which a summary leaves out.
+        const full = asked.some((d) => d.kind === 'rich-text') ? this.store.getObject(object.id) : undefined
+        const { properties, text } = this.propertyValues(full ?? object, asked, typesById)
+        if (Object.keys(properties).length) out.properties = properties
+        if (Object.keys(text).length) out.text = text
+      }
+      return out
+    }
   }
 
   /** Usernames or names (or "me") as the user ids a person filter compares; unknown ones stay as given. */
@@ -1701,6 +1803,9 @@ export interface AgentFilter {
   operator: FilterOperator
   value?: string | number | boolean | string[]
 }
+
+/** Built-in fields query's `fields` returns, under get_object's names. */
+const QUERY_VALUE_FIELDS = ['title', 'type', 'tags', 'date', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy', 'createdVia', 'updatedVia', 'coverUrl', 'icon', 'color', 'link']
 
 const BUILT_IN_FIELDS = ['title', 'tags', 'collections', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy', 'createdVia', 'updatedVia', 'date', 'type']
 

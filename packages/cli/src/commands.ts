@@ -49,6 +49,7 @@ export const USAGE = `vasta — your Vasta notes from the terminal (for you, scr
   vasta food <what you ate…>        log food, as /food: "2 slices of bread, coffee 200 ml at breakfast"
   vasta nutrition [YYYY-MM-DD]      a day's food: meals, totals against the goal, the week's budget
   vasta query [--type T]… [--where "Field op value"]… [--any] [--sort field[:desc]]
+                                    [--fields Key,Status] (their values with each object) [--offset N]
   vasta tool <name> [json]          call any tool of the MCP endpoint
 
 Options: --space <name|id> (default: your capture space), --json, --limit N, --prop name=value
@@ -198,6 +199,8 @@ export async function runCommand(argv: string[], call: Call, stdin: () => Promis
       where: { type: 'string', multiple: true },
       any: { type: 'boolean', default: false },
       sort: { type: 'string', multiple: true },
+      fields: { type: 'string' },
+      offset: { type: 'string' },
       done: { type: 'boolean', default: false },
       canvas: { type: 'boolean', default: false },
       mermaid: { type: 'boolean', default: false },
@@ -389,8 +392,20 @@ export async function runCommand(argv: string[], call: Call, stdin: () => Promis
         ...(values.where?.length ? { where: values.where.map(parseWhere) } : {}),
         ...(values.any ? { match: 'any' } : {}),
         ...(values.sort?.length ? { sort: values.sort.map((s) => ({ field: s.replace(/:(asc|desc)$/, ''), direction: s.endsWith(':desc') ? 'desc' : 'asc' })) } : {}),
+        ...(values.fields ? { fields: values.fields.split(',').map((f) => f.trim()).filter(Boolean) } : {}),
+        ...(values.offset ? { offset: Number(values.offset) } : {}),
       })
-      return out(result, (r: { total: number; objects: Summary[] }) => `${list(r.objects)}${r.total > r.objects.length ? `\n… ${r.total - r.objects.length} more (--limit)` : ''}`)
+      // With --fields, each object's values follow it on one line ("Key: A-1 · Tags: work").
+      const shown = (o: Summary) => {
+        const { id, title, type, updatedAt, date, preview, url, properties, text, ...builtIns } = o as unknown as Record<string, unknown>
+        const pairs = Object.entries({ ...builtIns, ...(properties as Record<string, unknown> | undefined) }).map(([name, value]) => `${name}: ${valueText(value)}`)
+        return pairs.length ? `\n    ${pairs.join(' · ')}` : ''
+      }
+      return out(result, (r: { total: number; objects: Summary[]; nextOffset?: number }) =>
+        r.objects.length
+          ? `${r.objects.map((o) => `${list([o])}${values.fields ? shown(o) : ''}`).join('\n')}${r.nextOffset !== undefined ? `\n… ${r.total - r.nextOffset} more (--offset ${r.nextOffset})` : ''}`
+          : list([])
+      )
     }
     case 'tool': {
       if (!rest[0]) throw new UsageError('vasta tool <name> [json arguments]')

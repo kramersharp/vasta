@@ -6,6 +6,14 @@ GitHub release page.
 
 ## Unreleased
 
+### Added
+
+- **Agents read property values in one query.** The MCP `query` tool takes `fields`, property names
+  (and tags, who made and changed an object, and the like) whose values come with each object as
+  `get_object` gives them, so syncing a list no longer needs one `get_object` per object. It also
+  takes `offset`, and answers `nextOffset` while more follow, to read past 500 results.
+  `vasta query` has `--fields` and `--offset`.
+
 ## 0.14.0 (2026-11-24)
 
 ### Added

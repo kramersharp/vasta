@@ -49,7 +49,7 @@ Code and Codex).
 | `get_object` | An object: type (and `typeDescription`), properties in words, tags (nested ones as paths), text fields as Markdown, backlinks (`id`, `title`, `kind`), `coverUrl`, `icon`, `color`, `pinned`, `agentContext`, who wrote it and through which agent, and what its type's rules say it lacks (`missing`) |
 | `get_daily_note` | A day's note (today by default, in the user's time zone), or `id: null` when it does not exist |
 | `write_daily_note` | Append Markdown to a day’s note, creating it with that text if needed |
-| `query` | Objects of some types, filtered and sorted like a query in the app |
+| `query` | Objects of some types, filtered and sorted like a query in the app; `total` is how many match. `fields` (property names, and `tags`, `createdAt`, `createdBy`, `updatedBy`, `createdVia`, `updatedVia`, `coverUrl`, `icon`, `color`, `link`) adds those values to each object as `get_object` gives them (properties under `properties`, rich text under `text`, empty ones left out), so a list is read in one call; an unknown name is refused with the valid ones. `limit` is at most 500: pass `nextOffset` back as `offset` for the next page, with a `sort` that holds while paging (by title or a key) |
 | `list_inbox` | Items captured lately (Telegram, quick capture, agents…) |
 | `list_templates` | The space's templates (by type, the default marked) and snippets, with the questions they ask |
 | `create_object` | A new object of a type, with properties and Markdown text; it starts from the type's default template, or `template` by name (`"blank"`: none), its questions answered by `answers`; `tags`, `icon` and `color` too |
@@ -227,6 +227,7 @@ vasta habit water +1                       # one more toward a daily goal ("5" s
 vasta food 2 slices of bread at breakfast  # log food; --day for another day
 vasta nutrition                            # today's meals, totals against the goal, the week
 vasta query --type Task --where "status is To do" --sort due
+vasta query --type Asset --sort Key --fields Key,Status --limit 500 --offset 500   # values too; the next page
 vasta board <id>                           # a whiteboard's elements and arrows
 vasta board <id> --canvas > plan.canvas    # as a JSON Canvas file (Obsidian opens it)
 echo 'graph LR; A[Idea] --> B[Plan]' | vasta board <id> --mermaid

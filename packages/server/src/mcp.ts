@@ -315,7 +315,7 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
     {
       title: 'Query objects',
       description:
-        'Objects of some types, filtered and sorted, like a query in the app. Fields are property names, "Relation.Field" through a relation, or title, tags, createdAt, updatedAt, createdBy, updatedBy, createdVia, updatedVia (the agent an object was written through: "createdVia is-not-empty" finds what agents wrote), date, type. People by username or name, "me" for the user ("Assignee contains me"). Operators: is, is-not, contains, not-contains, starts-with, is-empty, is-not-empty, is-checked, is-not-checked, gt, gte, lt, lte, before, after. Dates as YYYY-MM-DD.',
+        'Objects of some types, filtered and sorted, like a query in the app. Fields are property names, "Relation.Field" through a relation, or title, tags, createdAt, updatedAt, createdBy, updatedBy, createdVia, updatedVia (the agent an object was written through: "createdVia is-not-empty" finds what agents wrote), date, type. People by username or name, "me" for the user ("Assignee contains me"). Operators: is, is-not, contains, not-contains, starts-with, is-empty, is-not-empty, is-checked, is-not-checked, gt, gte, lt, lte, before, after. Dates as YYYY-MM-DD. With fields, each object carries those values as get_object gives them (properties by name, tags, createdBy…), so a list needs no get_object per object. More than limit: pass nextOffset back as offset, with a sort that holds while paging.',
       inputSchema: {
         space,
         types: z.array(z.string()).optional().describe('Type names or ids; all types when omitted'),
@@ -331,6 +331,11 @@ export function mcpServer(tools: AgentTools, version: string): McpServer {
         match: z.enum(['all', 'any']).optional().describe('Whether every condition must hold (default) or any'),
         sort: z.array(z.object({ field: z.string(), direction: z.enum(['asc', 'desc']).optional() })).optional(),
         limit: z.number().int().min(1).max(500).optional(),
+        offset: z.number().int().min(0).optional().describe('Objects to skip: the nextOffset of the page before'),
+        fields: z
+          .array(z.string())
+          .optional()
+          .describe('Property names, and tags, createdAt, createdBy, updatedBy, createdVia, updatedVia, coverUrl, icon, color or link, whose values come with each object (properties under "properties", rich text under "text")'),
       },
       annotations: READ,
     },
