@@ -7,6 +7,7 @@
 // changed) in the outbox. Pulled rows merge field by field, the newer HLC winning, so a local
 // change not pushed yet survives an older one from the server. Rich text merges through Yjs.
 import { newId } from './ids.ts'
+import { COMMENT_PREFIX, VIEW_ONLY_REFUSAL } from './comments.ts'
 import { Y } from '@vasta/editor-schema/yjs'
 import { OccurrenceError, calendarObjects, changeOccurrence, compareEntries, completeRepeat, dayReferences, objectEntries, type DayRange, type OccurrenceEdit } from './calendar.ts'
 import { calendarEntries, parseCalendar, type ParsedCalendar } from './ics.ts'
@@ -113,6 +114,18 @@ export interface PushBatch {
   snapshots: Map<Id, Y.Snapshot>
 }
 
+/**
+ * The comments of a viewer's refused change that also changed something else: they are theirs
+ * to write, so they stay in the outbox and go again on their own. A refused change of comments
+ * only goes nowhere again.
+ */
+function commentsToResend(change: SyncChange, error: string): string[] {
+  if (change.table !== 'objects' || error !== VIEW_ONLY_REFUSAL) return []
+  const fields = Object.keys(change.fields ?? {})
+  const comments = fields.filter((name) => name.startsWith(`props.${COMMENT_PREFIX}`))
+  return comments.length && (comments.length < fields.length || change.text !== undefined) ? comments : []
+}
+
 const TABLE_ORDER: Record<SyncTable, number> = { spaces: 0, types: 1, objects: 2, calendar_sources: 3 }
 
 export class ClientStore extends Store {
@@ -124,6 +137,8 @@ export class ClientStore extends Store {
   override actor = () => (this.remote ? undefined : this.user)
   private open = new Map<Id, { doc: Y.Doc; count: number; listener: (update: Uint8Array, origin: unknown) => void }>()
   private textListeners = new Set<(id: Id, update: Uint8Array, origin: unknown) => void>()
+  private textResetListeners = new Set<(id: Id, state: Uint8Array) => void>()
+  private textGoneListeners = new Set<(id: Id) => void>()
   private parsedCalendars = new Map<Id, { version: string; calendar: ParsedCalendar }>()
   /** Rows written since the last takeChanges; purged objects keep what the UI needs to know of them. */
   private changed = new Map<string, { table: SyncTable; id: Id; spaceId: Id; typeId?: Id }>()
@@ -219,7 +234,10 @@ export class ClientStore extends Store {
             return
           }
           refused.push(this.keepRefusal(change.table, change.id, result.error))
-          this.db.prepare('DELETE FROM sync_outbox WHERE kind = ? AND id = ?').run(change.table, change.id)
+          const resend = commentsToResend(change, result.error)
+          for (const field of [...Object.keys(change.fields ?? {}), ...(change.text !== undefined ? [TEXT] : [])]) if (!resend.includes(field)) remove(field)
+          if (result.row) this.restoreRow(result.row, change.text !== undefined)
+          else if (result.row === null) this.dropRow(change.table, change.id)
           return
         }
         const clock = this.syncRow(change.table, change.id)?.clock ?? {}
@@ -235,6 +253,68 @@ export class ClientStore extends Store {
       })
     })
     return refused
+  }
+
+  /**
+   * Go back to the server's copy of a row after a refused change: its fields and clock, except
+   * those still in the outbox (made since, or comments to send again), which keep this device's
+   * value and clock. `resetText`: the text change was refused too, so the local document is
+   * dropped and fetched again in full with the next pull.
+   */
+  private restoreRow(row: PulledRow, resetText: boolean) {
+    const { table, id } = row
+    const local = this.syncRow(table, id)
+    const pending = (this.db.prepare('SELECT field FROM sync_outbox WHERE kind = ? AND id = ?').all(table, id) as { field: string }[]).map((r) => r.field)
+    const values = local ? recordFields(table, local.record as never) : {}
+    const kept = pending.filter((name) => name !== TEXT && local?.clock[name])
+    const record = applyFields(table, row.record as never, Object.fromEntries(kept.map((name) => [name, values[name] ?? null]))) as SyncRecords[SyncTable]
+    const clock = { ...row.clock, ...Object.fromEntries(kept.map((name) => [name, local!.clock[name]!])) }
+    this.asRemote(() => {
+      if (table === 'spaces') this.putSpace(record as SyncRecords['spaces'], clock)
+      else if (table === 'types') this.putType(record as ObjectType, clock)
+      else if (table === 'objects') {
+        if (resetText) {
+          this.db.prepare('DELETE FROM object_docs WHERE object_id = ?').run(id)
+          this.db.prepare('DELETE FROM sync_text WHERE object_id = ?').run(id)
+          const open = this.open.get(id)
+          if (open) {
+            open.doc.off('update', open.listener)
+            open.doc = new Y.Doc()
+            open.doc.on('update', open.listener)
+            // An editor's document holds the refused change too, and updates cannot take it out.
+            const state = Y.encodeStateAsUpdate(open.doc)
+            for (const reset of this.textResetListeners) reset(id, state)
+          }
+          this.setMeta('sync.text', JSON.stringify([...new Set([...this.staleText(), id])]))
+        }
+        this.putObjectRow(record as ObjectRecord, clock)
+      } else this.putCalendarSource(record as SyncRecords['calendar_sources'], undefined, clock)
+    })
+  }
+
+  /**
+   * Drop this device's copy of an object or type the server refused and does not have (made
+   * here, so nobody else has it), with its text and what was waiting to be pushed of it. A type
+   * goes alone: its objects are answered on their own.
+   */
+  private dropRow(table: SyncTable, id: Id) {
+    if (table !== 'objects' && table !== 'types') return
+    const row = this.syncRow(table, id)
+    this.asRemote(() => {
+      if (table === 'objects') this.purgeObject(id)
+      else this.db.prepare('DELETE FROM types WHERE id = ?').run(id)
+    })
+    this.db.prepare('DELETE FROM sync_outbox WHERE kind = ? AND id = ?').run(table, id)
+    this.db.prepare('DELETE FROM sync_text WHERE object_id = ?').run(id)
+    const stale = this.staleText()
+    if (stale.includes(id)) this.setMeta('sync.text', JSON.stringify(stale.filter((s) => s !== id)))
+    const open = table === 'objects' ? this.open.get(id) : undefined
+    if (open) {
+      open.doc.off('update', open.listener)
+      this.open.delete(id)
+      for (const gone of this.textGoneListeners) gone(id)
+    }
+    if (row) this.noteRow(table, id, row.spaceId, table === 'objects' ? (row.record as ObjectRecord).typeId : undefined)
   }
 
   private keepRefusal(table: SyncTable, rowId: Id, reason: string): RefusedChange {
@@ -562,6 +642,24 @@ export class ClientStore extends Store {
   onTextUpdate(listener: (id: Id, update: Uint8Array, origin: unknown) => void): () => void {
     this.textListeners.add(listener)
     return () => this.textListeners.delete(listener)
+  }
+
+  /**
+   * Hear when an open document is replaced (its change was refused; the server's copy follows as
+   * updates): an editor bound to it starts again from `state`, a document of its own.
+   */
+  onTextReset(listener: (id: Id, state: Uint8Array) => void): () => void {
+    this.textResetListeners.add(listener)
+    return () => this.textResetListeners.delete(listener)
+  }
+
+  /**
+   * Hear when an open document's object leaves the replica (made on this device, then refused):
+   * its editors close, and the page shows it missing.
+   */
+  onTextGone(listener: (id: Id) => void): () => void {
+    this.textGoneListeners.add(listener)
+    return () => this.textGoneListeners.delete(listener)
   }
 
   /** Keep an object's document in memory and return its whole state, for an editor to start from. */

@@ -111,7 +111,9 @@ left or deleted (drop it); one that appears (just shared, or restored) is pulled
 
 **`POST /api/sync/push`** `{ "protocol": 2, "changes": [{ "table", "id", "spaceId"?, "createdAt"?,
 "fields"?: { "<name>": { "value", "hlc" } }, "text"?: "<Yjs update, base64>" }] }` (at most 1000)
-→ `{ "protocol": 2, "rev", "changes": [{ "table", "id", "lost": ["title"], "error"? }] }`.
+→ `{ "protocol": 2, "rev", "changes": [{ "table", "id", "lost": ["title"], "error"?, "row"? }] }`; a refused
+change of a row the user can see answers it as stored (`row`, as in a pull), and `row: null` when
+the server has no such row for them.
 
 Each change is checked on its own and refused whole, with an `error`, when: the table or a field is
 unknown or not the device's to change, a value has the wrong shape, an HLC is invalid or too far
@@ -188,7 +190,12 @@ manage spaces, members and calendar subscriptions) syncs first, calls the server
 so the result is in the replica. Offline those say "This needs a connection to the server."
 
 **Refused changes** leave the outbox but are kept in `sync_refused`, listed in Settings › This
-device with the reason until dismissed, and announced once with a toast.
+device with the reason until dismissed, and announced once with a toast. The replica goes back to
+the `row` the server answered (its values and clocks; a refused text change drops the local text,
+fetched again in full with the pull, and editors open on it start again on the new document:
+`onTextReset`). With `row: null` it drops an object or type it made, with its text; an editor open on it closes
+(`onTextGone`) and the page shows the object missing. A viewer's change that held their comments with an edit
+keeps the comments in the outbox, and they go again on their own.
 
 ### The first sync
 

@@ -90,7 +90,10 @@ several devices or offline all arrive and merge one by one, with no table of the
 plain; `@username` mentions a member (`mentionedPeople`), links are shown as links. **Only the
 author** adds, changes or deletes a comment: the server's store refuses a user's write that does
 otherwise (`commentAuthorshipProblem`, `WriteRefused`): `403` over HTTP, the change refused whole
-in a push. The object page lists them under the text (`ObjectComments`; @ offers the members;
+in a push. A comment written must have exactly that shape: no other keys, `at` and `editedAt`
+dates, text up to 20,000 characters; comments stored earlier load as they are. A value under a `comment:` key that is not a comment
+is like any other field: a viewer cannot replace or delete it. `commentsOf` reads
+only those fields and takes a comment's id from its key. The object page lists them under the text (`ObjectComments`; @ offers the members;
 ⌘ Enter sends; authors edit and delete theirs). They are not in full-text search or the activity
 log. Agents read them in `get_object` and write with `add_comment`. Comments are the one thing a space's **viewers** may write ([accounts.md](accounts.md#roles)): the store takes a viewer's write only when it changes nothing but their own comments.
 

@@ -2,6 +2,7 @@
 // clocks, and the fields of each synced record that merge one by one, the later write winning.
 // See docs/sync.md.
 import type { CalendarSource, Id, IsoDateTime, ObjectRecord, ObjectType, Space } from './model.ts'
+import type { PulledRow } from './store.ts'
 
 /** Version of the pull/push protocol; a client speaking another one resets its replica. */
 export const SYNC_PROTOCOL = 2
@@ -132,6 +133,11 @@ export interface SyncChangeResult {
   lost: string[]
   /** Why the change was refused as a whole (nothing of it was kept). */
   error?: string
+  /**
+   * With an error: the row as stored, which the client goes back to; null when the server has no
+   * such row the caller can see (the client drops its copy of a row it made).
+   */
+  row?: PulledRow | null
 }
 
 /** Field name → value of a record, null when absent. Map entries are `<map>.<key>` (`props.status`). */

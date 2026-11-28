@@ -136,11 +136,23 @@ export function push(store: NodeStore, spaceIds: Set<Id>, changes: SyncChange[],
         if (row.written) written.push(row.written)
       } catch (error) {
         if (!(error instanceof Refused || error instanceof ClockDriftError || error instanceof WriteRefused)) throw error
-        results.push({ table, id, lost: [], error: error.message })
+        results.push({ table, id, lost: [], error: error.message, ...storedRow(store, spaceIds, table, id) })
       }
     }
   })
   return { rev: store.currentRev(), changes: results, written }
+}
+
+/**
+ * A refused change's row as stored, when the caller can see it, so their device goes back to it;
+ * null when there is none for them.
+ */
+function storedRow(store: NodeStore, spaceIds: Set<Id>, table: string, id: string): { row?: PulledRow | null } {
+  if (!SYNC_TABLES.includes(table as SyncTable)) return {}
+  const row = store.syncRow(table as SyncTable, id)
+  if (!row || !spaceIds.has(row.spaceId)) return { row: null }
+  const vector = table === 'objects' ? store.textVectors([id]).get(id) : undefined
+  return { row: vector ? { ...row, textVector: toBase64(vector) } : row }
 }
 
 function merge(store: NodeStore, spaceIds: Set<Id>, change: SyncChange, now: () => string): { lost: string[]; written?: SyncRow } {

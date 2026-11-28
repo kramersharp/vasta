@@ -69,6 +69,22 @@ function onMessage(message: MessageEvent<Answer | WorkerEvent>) {
   else if (data.event === 'text') {
     const session = sessions.get(data.objectId)
     if (session?.doc) Y!.applyUpdate(session.doc, data.update, FROM_REPLICA)
+  } else if (data.event === 'textReset') {
+    // The replica replaced the document (a refused change): a new one, as the replica's, for every
+    // editor of it; updates could not take the refused change out of the old one.
+    const session = sessions.get(data.objectId)
+    if (!session?.doc) return
+    const old = session.doc
+    session.doc = textDoc(data.objectId, data.state)
+    for (const listener of session.resets) listener()
+    old.destroy()
+  } else if (data.event === 'textGone') {
+    // The replica no longer has the object: its editors close (the worker closed its document).
+    const session = sessions.get(data.objectId)
+    if (!session) return
+    sessions.delete(data.objectId)
+    for (const listener of session.gones) listener()
+    session.doc?.destroy()
   }
 }
 
@@ -214,46 +230,82 @@ if (typeof document !== 'undefined') {
 // and every other change to that copy (a pull, a capture marked done) comes back as an update.
 
 const FROM_REPLICA = 'replica'
-const sessions = new Map<Id, { doc?: Yjs.Doc; count: number; opening?: Promise<Yjs.Doc> }>()
+const sessions = new Map<Id, { doc?: Yjs.Doc; count: number; opening?: Promise<Yjs.Doc>; resets: Set<() => void>; gones: Set<() => void> }>()
 /** Yjs loads with the first editor, not with the app. */
 let Y: typeof Yjs | undefined
 
 export interface TextSession {
-  doc: Yjs.Doc
+  /** The document to edit; a new one after a reset (onReset). */
+  readonly doc: Yjs.Doc
   release: () => void
+  /** Hear when `doc` is replaced (the replica dropped a refused change): bind editors to the new one. */
+  onReset?: (listener: () => void) => () => void
+  /** Hear when the object left the replica (made on this device, then refused): show it missing. */
+  onGone?: (listener: () => void) => () => void
+}
+
+/** A document for editors, from the replica's state; its own updates go to the replica. */
+function textDoc(objectId: Id, state: Uint8Array): Yjs.Doc {
+  const doc = new Y!.Doc()
+  Y!.applyUpdate(doc, state, FROM_REPLICA)
+  doc.on('update', (update: Uint8Array, origin: unknown) => {
+    if (origin !== FROM_REPLICA) notify({ op: 'text', objectId, update })
+  })
+  return doc
 }
 
 /** The object's text as a Y.Doc kept in step with the replica; release it when the editor goes. */
 export async function openText(objectId: Id): Promise<TextSession> {
   let session = sessions.get(objectId)
   if (!session) {
-    session = { count: 0 }
+    session = { count: 0, resets: new Set(), gones: new Set() }
     sessions.set(objectId, session)
     const current = session
     current.opening = Promise.all([import('yjs'), send({ op: 'openText', objectId }) as Promise<Uint8Array>]).then(([module, state]) => {
       Y ??= module
-      const doc = new Y.Doc()
-      Y.applyUpdate(doc, state, FROM_REPLICA)
-      doc.on('update', (update: Uint8Array, origin: unknown) => {
-        if (origin !== FROM_REPLICA) notify({ op: 'text', objectId, update })
-      })
-      current.doc = doc
-      return doc
+      current.doc = textDoc(objectId, state)
+      return current.doc
     })
     current.opening.catch(() => sessions.delete(objectId))
   }
   session.count++
-  const doc = await session.opening!
+  await session.opening!
+  const current = session
   let released = false
+  const mine = new Set<() => void>()
   return {
-    doc,
+    get doc() {
+      return current.doc!
+    },
     release: () => {
       if (released) return
       released = true
-      if (--session.count > 0) return
+      for (const listener of mine) {
+        current.resets.delete(listener)
+        current.gones.delete(listener)
+      }
+      // Gone already: the worker closed the document and nothing else holds it.
+      if (sessions.get(objectId) !== current) return
+      if (--current.count > 0) return
       sessions.delete(objectId)
       notify({ op: 'closeText', objectId })
-      doc.destroy()
+      current.doc?.destroy()
+    },
+    onReset: (listener) => {
+      mine.add(listener)
+      current.resets.add(listener)
+      return () => {
+        mine.delete(listener)
+        current.resets.delete(listener)
+      }
+    },
+    onGone: (listener) => {
+      mine.add(listener)
+      current.gones.add(listener)
+      return () => {
+        mine.delete(listener)
+        current.gones.delete(listener)
+      }
     },
   }
 }

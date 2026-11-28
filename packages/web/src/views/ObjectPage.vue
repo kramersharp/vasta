@@ -155,8 +155,17 @@ let timer: ReturnType<typeof setTimeout> | undefined
  * devices), and a save writes only the fields changed since `base`, the copy last loaded or saved.
  */
 const text = shallowRef<TextSession | null>(null)
+/** Counts the text session's resets (a refused change): the editors start again on its new document. */
+const textResets = ref(0)
 let base: ObjectRecord | undefined
-const textFields = computed(() => Object.fromEntries(richFields.value.map((p) => [p.id, text.value ? { doc: text.value.doc, field: p.id } : undefined])))
+const textFields = computed(() => {
+  void textResets.value
+  return Object.fromEntries(richFields.value.map((p) => [p.id, text.value ? { doc: text.value.doc, field: p.id } : undefined]))
+})
+const boardDoc = computed(() => {
+  void textResets.value
+  return board.value?.doc
+})
 /** A whiteboard's document: the text session, or one over the sync routes without the replica. */
 const isWhiteboard = computed(() => type.value?.system === 'whiteboard')
 const board = shallowRef<TextSession | null>(null)
@@ -305,6 +314,15 @@ onMounted(async () => {
   // properties, is among that space's types.
   if (!inPane.value && !embedded.value && workspace.space?.id !== object.value.spaceId) await loadWorkspace(object.value.spaceId)
   if (useReplica()) text.value = await openText(props.id).catch(() => null)
+  text.value?.onReset?.(() => textResets.value++)
+  text.value?.onGone?.(() => {
+    // Made on this device and refused by the server: there is nothing left to show or save.
+    status.value = 'saved'
+    text.value?.release()
+    if (board.value === text.value) board.value = null
+    text.value = null
+    missing.value = true
+  })
   if (isWhiteboard.value && !embedded.value) {
     board.value = text.value ?? (await openRemoteText(props.id).catch(() => null))
     boardFailed.value = !board.value
@@ -1080,7 +1098,7 @@ async function startFrom(template: ObjectRecord) {
           :style="!boardFull && !boardLayout && boardHeight ? { height: `${boardHeight}px` } : undefined"
           @keydown.esc="!$event.defaultPrevented && (boardFull = false)"
         >
-          <WhiteboardCanvas v-if="board" :doc="board.doc" :board-id="object.id" :title="object.title" :readonly="!!object.deletedAt || viewOnly" />
+          <WhiteboardCanvas v-if="boardDoc" :key="textResets" :doc="boardDoc" :board-id="object.id" :title="object.title" :readonly="!!object.deletedAt || viewOnly" />
           <div v-else class="grid h-full place-items-center text-sm text-ink-faint">{{ boardFailed ? t('object.boardNeedsConnection') : t('object.boardOpening') }}</div>
           <button
             class="absolute right-3 top-3 grid h-8 w-8 place-items-center rounded-lg border border-line bg-surface text-ink-soft shadow-sm hover:bg-hover hover:text-ink"
@@ -1098,7 +1116,7 @@ async function startFrom(template: ObjectRecord) {
         <h2 v-if="richFields.length > 1 || index > 0" class="mb-2 text-sm font-semibold text-ink-soft">{{ propName(field) }}</h2>
         <DocEditor
           v-if="editorsReady"
-          :key="text ? 'yjs' : 'json'"
+          :key="text ? `yjs-${textResets}` : 'json'"
           :doc="object.content[field.id]"
           :text="textFields[field.id]"
           :object-id="object.id"

@@ -13,6 +13,8 @@ GitHub release page.
   delete anything. The server enforces it on every path (the app, offline devices syncing, API
   and capture tokens, Telegram, agents over MCP), and the app shows **View only** and hides
   editing. Change a member's role in Settings › Space, or `pnpm vasta space share … --role viewer`.
+  A viewer's device that made other changes offline goes back to the space as stored (open
+  editors included, and without what it created), and keeps the comments made with them. A comment written must have exactly a comment's fields.
 
 ## 0.14.0 (2026-11-24)
 

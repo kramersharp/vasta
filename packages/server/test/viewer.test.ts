@@ -244,6 +244,188 @@ describe('viewer role', () => {
     expect(phone.store.outboxSize()).toBe(0)
   })
 
+  it('a viewer’s device goes back to the stored row after a refused edit, and keeps the comments made with it', async () => {
+    const { store, owner, viewer } = setup()
+    const page = await made(owner, { typeId: builtinTypeId('s', 'page'), title: 'Handbook', content: { [BODY_PROPERTY_ID]: paragraphs('Read me') } })
+    const phone = new Device('phone', viewer.request)
+    phone.store.user = viewer.user.id
+    await phone.sync.sync()
+
+    // An edit alone: refused, and the replica shows the server's title and text again.
+    phone.store.saveObject({ ...phone.store.getObject(page.id)!, title: 'Renamed on the phone' }, now())
+    const editor = phone.edit(page.id)
+    editor.type('Typed on the phone')
+    editor.close()
+    expect((await phone.sync.sync()).refused.map((r) => r.reason)).toEqual([VIEW_ONLY_REFUSAL])
+    expect(phone.store.getObject(page.id)).toMatchObject({ title: 'Handbook' })
+    expect(texts(phone.store.getObject(page.id)!.content[BODY_PROPERTY_ID])).toEqual(['Read me'])
+    expect(texts(store.getObject(page.id)!.content[BODY_PROPERTY_ID])).toEqual(['Read me'])
+    // Later changes on the server still arrive.
+    await owner.request(`/api/objects/${page.id}`, json({ ...store.getObject(page.id)!, title: 'Handbook v2' }, 'PUT'))
+    await phone.sync.sync()
+    expect(phone.store.getObject(page.id)).toMatchObject({ title: 'Handbook v2' })
+
+    // A comment and an edit in the same change: the comment arrives, the edit does not.
+    const local = phone.store.getObject(page.id)!
+    addComment(local, viewer.user.id, 'Made with a rename', now())
+    phone.store.saveObject({ ...local, title: 'Mine' }, now())
+    const result = await phone.sync.sync()
+    expect(result.refused.map((r) => r.reason)).toEqual([VIEW_ONLY_REFUSAL])
+    expect(store.getObject(page.id)).toMatchObject({ title: 'Handbook v2' })
+    expect(commentsOf(store.getObject(page.id)!).map((c) => c.text)).toEqual(['Made with a rename'])
+    expect(phone.store.getObject(page.id)).toMatchObject({ title: 'Handbook v2' })
+    expect(commentsOf(phone.store.getObject(page.id)!).map((c) => c.text)).toEqual(['Made with a rename'])
+    expect(phone.store.outboxSize()).toBe(0)
+  })
+
+  it('a viewer’s open editor goes back to the stored text after a refused text change', async () => {
+    const { store, owner, viewer } = setup()
+    const page = await made(owner, { typeId: builtinTypeId('s', 'page'), title: 'Handbook', content: { [BODY_PROPERTY_ID]: paragraphs('Read me') } })
+    const phone = new Device('phone', viewer.request)
+    phone.store.user = viewer.user.id
+    await phone.sync.sync()
+    const editor = phone.edit(page.id)
+    editor.type('Typed on the phone')
+    expect((await phone.sync.sync()).refused.map((r) => r.reason)).toEqual([VIEW_ONLY_REFUSAL])
+    expect(editor.text()).toEqual(['Read me'])
+    // The editor stays in step with the server afterwards.
+    await owner.request(`/api/objects/${page.id}`, json({ ...store.getObject(page.id)!, content: { [BODY_PROPERTY_ID]: paragraphs('Read me', 'Added by the owner') } }, 'PUT'))
+    await phone.sync.sync()
+    expect(editor.text()).toEqual(['Read me', 'Added by the owner'])
+    expect(texts(phone.store.getObject(page.id)!.content[BODY_PROPERTY_ID])).toEqual(['Read me', 'Added by the owner'])
+    editor.close()
+    expect(phone.store.outboxSize()).toBe(0)
+  })
+
+  it('a viewer’s device drops the rows it made offline once the server refuses them, and keeps its other changes', async () => {
+    const { store, owner, viewer } = setup()
+    const page = await made(owner, { typeId: builtinTypeId('s', 'page'), title: 'Handbook' })
+    const phone = new Device('phone', viewer.request)
+    phone.store.user = viewer.user.id
+    await phone.sync.sync()
+    const type = phone.store.createType({ spaceId: 's', name: 'Offline type' }, now())
+    const offline = phone.store.createObject({ typeId: builtinTypeId('s', 'page'), title: 'Made offline' }, now())
+    const onType = phone.store.createObject({ typeId: type.id, title: 'On the offline type' }, now())
+    const local = phone.store.getObject(page.id)!
+    addComment(local, viewer.user.id, 'Kept', now())
+    phone.store.saveObject(local, now())
+    const result = await phone.sync.sync()
+    expect(result.refused.length).toBe(3)
+    for (const id of [offline.id, onType.id]) expect(phone.store.getObject(id)).toBeUndefined()
+    expect(phone.store.getType(type.id)).toBeUndefined()
+    expect(phone.store.listObjects(builtinTypeId('s', 'page')).map((o) => o.title)).toEqual(['Handbook'])
+    expect(commentsOf(store.getObject(page.id)!).map((c) => c.text)).toEqual(['Kept'])
+    expect(commentsOf(phone.store.getObject(page.id)!).map((c) => c.text)).toEqual(['Kept'])
+    expect(phone.store.outboxSize()).toBe(0)
+  })
+
+  it('tells an editor open on an object the device made offline that it is gone once refused', async () => {
+    const { viewer } = setup()
+    const phone = new Device('phone', viewer.request)
+    phone.store.user = viewer.user.id
+    await phone.sync.sync()
+    const offline = phone.store.createObject({ typeId: builtinTypeId('s', 'page'), title: 'Made offline' }, now())
+    const editor = phone.edit(offline.id)
+    editor.type('Typed offline')
+    expect((await phone.sync.sync()).refused.length).toBe(1)
+    expect(editor.gone).toBe(true)
+    expect(phone.store.getObject(offline.id)).toBeUndefined()
+    expect(phone.store.loadText(offline.id)).toBeUndefined()
+    // Typing into the editor that is gone saves nothing; closing it is harmless.
+    expect(() => editor.type('More')).toThrow()
+    editor.close()
+    expect(phone.store.getObject(offline.id)).toBeUndefined()
+    expect(phone.store.outboxSize()).toBe(0)
+  })
+
+  it('takes a viewer’s object write only when it changes their comments, and nothing else, not even an empty value', async () => {
+    const { store, owner, viewer } = setup()
+    const task = await made(owner, { typeId: builtinTypeId('s', 'task'), title: 'Policy review' })
+    const before = snapshot(store)
+    const rev = store.currentRev()
+    const object = (await (await viewer.request(`/api/objects/${task.id}`)).json()) as ObjectRecord
+    // REST: the object as it is, and with an empty value added.
+    expect((await viewer.request(`/api/objects/${task.id}`, json(object, 'PUT'))).status).toBe(403)
+    expect((await viewer.request(`/api/objects/${task.id}`, json({ ...object, props: { ...object.props, injected: null } }, 'PUT'))).status).toBe(403)
+    // Sync: a field set to the value it has, and an empty map entry.
+    const pushed = (await (
+      await viewer.request('/api/sync/push', json({
+        protocol: SYNC_PROTOCOL,
+        changes: [
+          { table: 'objects', id: task.id, fields: { title: { value: 'Policy review', hlc: hlc() } } },
+          { table: 'objects', id: task.id, fields: { 'props.injected': { value: null, hlc: hlc() } } },
+        ],
+      }))
+    ).json()) as { changes: { error?: string }[] }
+    expect(pushed.changes.map((c) => c.error)).toEqual([VIEW_ONLY_REFUSAL, VIEW_ONLY_REFUSAL])
+    expect(snapshot(store)).toBe(before)
+    expect(store.currentRev()).toBe(rev)
+    expect(store.getObject(task.id)?.updatedBy).not.toBe(viewer.user.id)
+    // A comment still goes through, over both.
+    addComment(object, viewer.user.id, 'Over REST', at)
+    expect((await viewer.request(`/api/objects/${task.id}`, json(object, 'PUT'))).status).toBe(200)
+    const comment = { kind: 'comment', value: { author: viewer.user.id, at, text: 'Over sync' } }
+    const synced = (await (
+      await viewer.request('/api/sync/push', json({ protocol: SYNC_PROTOCOL, changes: [{ table: 'objects', id: task.id, fields: { 'props.comment:s1': { value: comment, hlc: hlc() } } }] }))
+    ).json()) as { changes: { error?: string }[] }
+    expect(synced.changes[0]!.error).toBeUndefined()
+    expect(commentsOf(store.getObject(task.id)!).map((c) => c.text).sort()).toEqual(['Over REST', 'Over sync'])
+    expect(store.getObject(task.id)!.props).not.toHaveProperty('injected')
+  })
+
+  it('keeps a value that is not a comment under a comment key out of a viewer’s reach', async () => {
+    const { store, owner, viewer } = setup()
+    const task = await made(owner, { typeId: builtinTypeId('s', 'task'), title: 'Policy review' })
+    outsideActor(() => store.putObject({ ...store.getObject(task.id)!, props: { 'comment:x': { kind: 'text', value: 'Not a comment' } } }))
+    const before = snapshot(store)
+    const object = (await (await viewer.request(`/api/objects/${task.id}`)).json()) as ObjectRecord
+    const replaced = { kind: 'comment', value: { author: viewer.user.id, at, text: 'Mine now' } }
+    expect((await viewer.request(`/api/objects/${task.id}`, json({ ...object, props: {} }, 'PUT'))).status).toBe(403)
+    expect((await viewer.request(`/api/objects/${task.id}`, json({ ...object, props: { 'comment:x': replaced } }, 'PUT'))).status).toBe(403)
+    const pushed = (await (
+      await viewer.request('/api/sync/push', json({
+        protocol: SYNC_PROTOCOL,
+        changes: [
+          { table: 'objects', id: task.id, fields: { 'props.comment:x': { value: null, hlc: hlc() } } },
+          { table: 'objects', id: task.id, fields: { 'props.comment:x': { value: replaced, hlc: hlc() } } },
+        ],
+      }))
+    ).json()) as { changes: { error?: string }[] }
+    expect(pushed.changes.map((c) => c.error)).toEqual([VIEW_ONLY_REFUSAL, VIEW_ONLY_REFUSAL])
+    expect(snapshot(store)).toBe(before)
+  })
+
+  it('takes a comment only in its exact shape, and names it by its key', async () => {
+    const { store, owner, viewer } = setup()
+    const task = await made(owner, { typeId: builtinTypeId('s', 'task'), title: 'Policy review' })
+    const padded = { kind: 'comment', value: { author: viewer.user.id, at, text: 'Short', id: 'other', extra: 'x'.repeat(100_000) } }
+    const object = (await (await viewer.request(`/api/objects/${task.id}`)).json()) as ObjectRecord
+    const put = await viewer.request(`/api/objects/${task.id}`, json({ ...object, props: { ...object.props, 'comment:c1': padded } }, 'PUT'))
+    expect(put.status).toBe(403)
+    const pushed = (await (
+      await viewer.request('/api/sync/push', json({ protocol: SYNC_PROTOCOL, changes: [{ table: 'objects', id: task.id, fields: { 'props.comment:c1': { value: padded, hlc: hlc() } } }] }))
+    ).json()) as { changes: { error?: string }[] }
+    expect(pushed.changes[0]!.error).toBeDefined()
+    for (const bad of [
+      { kind: 'comment', value: { author: viewer.user.id, at: 'yesterday', text: 'Short' } },
+      { kind: 'comment', value: { author: viewer.user.id, at, text: 'Short', editedAt: 5 } },
+      { kind: 'comment', value: { author: viewer.user.id, at, text: 'Short' }, extra: true },
+    ]) {
+      const current = (await (await viewer.request(`/api/objects/${task.id}`)).json()) as ObjectRecord
+      expect((await viewer.request(`/api/objects/${task.id}`, json({ ...current, props: { ...current.props, 'comment:c2': bad } }, 'PUT'))).status).toBe(403)
+    }
+    expect(commentsOf(store.getObject(task.id)!)).toEqual([])
+
+    // A comment stored before (extra fields and all) still loads, under its key's id, and others
+    // can still be added next to it.
+    outsideActor(() => store.putObject({ ...store.getObject(task.id)!, props: { 'comment:old': { kind: 'comment', value: { author: owner.user.id, at, text: 'Earlier', id: 'spoofed', note: 1 } as never } } }))
+    expect(commentsOf(store.getObject(task.id)!)).toEqual([{ id: 'old', author: owner.user.id, at, text: 'Earlier' }])
+    const current = (await (await viewer.request(`/api/objects/${task.id}`)).json()) as ObjectRecord
+    addComment(current, viewer.user.id, 'Fine', at, 'c3')
+    expect((await viewer.request(`/api/objects/${task.id}`, json(current, 'PUT'))).status).toBe(200)
+    expect(commentsOf(store.getObject(task.id)!).map((c) => c.id)).toEqual(['c3', 'old'])
+  })
+
   it('guards the store itself: a viewer’s write is refused on any path, the server’s own jobs are not', () => {
     const { store, viewer } = setup()
     const object = newObject(store.getType(builtinTypeId('s', 'page'))!, { title: 'Direct' }, 'direct', at)

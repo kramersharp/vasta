@@ -79,20 +79,42 @@ export class Device {
    * open document, as the web app's text sessions are.
    */
   edit(id: string) {
-    const doc = new Y.Doc()
-    Y.applyUpdate(doc, this.store.openText(id), 'replica')
+    const start = (state: Uint8Array) => {
+      const next = new Y.Doc()
+      Y.applyUpdate(next, state, 'replica')
+      next.on('update', (update: Uint8Array, origin: unknown) => {
+        if (origin !== 'replica') this.store.applyLocalText(id, update, now(), 'editor')
+      })
+      return next
+    }
+    let doc = start(this.store.openText(id))
     const stop = this.store.onTextUpdate((objectId, update, origin) => {
       if (objectId === id && origin !== 'editor') Y.applyUpdate(doc, update, 'replica')
     })
-    doc.on('update', (update: Uint8Array, origin: unknown) => {
-      if (origin !== 'replica') this.store.applyLocalText(id, update, now(), 'editor')
+    // The replica dropped its document (a refused change): start again from its new one.
+    const stopReset = this.store.onTextReset((objectId, state) => {
+      if (objectId !== id) return
+      doc.destroy()
+      doc = start(state)
+    })
+    // The object went from the replica (made here, refused): the page shows it missing.
+    let gone = false
+    const stopGone = this.store.onTextGone((objectId) => {
+      if (objectId === id) gone = true
     })
     return {
-      doc,
+      get doc() {
+        return doc
+      },
+      get gone() {
+        return gone
+      },
       type: (...lines: string[]) => writeContent(doc, { [BODY_PROPERTY_ID]: paragraphs(...lines) }, undefined, [BODY_PROPERTY_ID]),
       text: () => texts(readContent(doc)[BODY_PROPERTY_ID]),
       close: () => {
         stop()
+        stopReset()
+        stopGone()
         this.store.closeText(id)
       },
     }

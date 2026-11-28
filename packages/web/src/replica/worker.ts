@@ -99,6 +99,15 @@ async function open(userId: Id, wait = false) {
   store.onTextUpdate((objectId, update, origin) => {
     if (origin !== EDITOR) post({ event: 'text', objectId, update })
   })
+  store.onTextReset((objectId, state) => {
+    // What the editor typed and the worker has not saved yet went into the refused document too.
+    queued.delete(objectId)
+    post({ event: 'textReset', objectId, state })
+  })
+  store.onTextGone((objectId) => {
+    queued.delete(objectId)
+    post({ event: 'textGone', objectId })
+  })
   status.ready = store.filled()
   status.pending = store.outboxSize()
   status.refused = store.refusedChanges()

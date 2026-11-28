@@ -157,11 +157,24 @@ function rowToCalendarSource(row: Row): CalendarSource {
   }
 }
 
-/** Whether an object write changes nothing but its comments: the only write a viewer may make. */
+/**
+ * Whether an object write changes its comments and nothing else: the only write a viewer may make.
+ * A value under a comment key that is not a comment counts as any other field, and an entry
+ * written empty (null) differs from one that is not there.
+ */
 function onlyCommentsChanged(before: ObjectRecord, after: ObjectRecord): boolean {
-  const others = (object: ObjectRecord) =>
-    Object.fromEntries(Object.entries(recordFields('objects', object)).filter(([key, value]) => !key.startsWith(`props.${COMMENT_PREFIX}`) && value !== null))
-  return canonicalJson(others(before)) === canonicalJson(others(after)) && canonicalJson(before.content) === canonicalJson(after.content)
+  const isComment = (key: string, value: unknown) => key.startsWith(`props.${COMMENT_PREFIX}`) && (value as { kind?: unknown } | null)?.kind === 'comment'
+  const split = (object: ObjectRecord) => {
+    const entries = Object.entries(recordFields('objects', object))
+    return { comments: Object.fromEntries(entries.filter(([key, value]) => isComment(key, value))), others: Object.fromEntries(entries.filter(([key, value]) => !isComment(key, value))) }
+  }
+  const old = split(before)
+  const next = split(after)
+  return (
+    canonicalJson(old.comments) !== canonicalJson(next.comments) &&
+    canonicalJson(old.others) === canonicalJson(next.others) &&
+    canonicalJson(before.content) === canonicalJson(after.content)
+  )
 }
 
 const SUMMARY_COLUMNS = `o.id, o.space_id, o.type_id, o.title, o.description, o.icon, o.cover_url, o.color, o.parent_id, o.aliases, o.tag_ids,

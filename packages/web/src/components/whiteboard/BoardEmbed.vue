@@ -21,6 +21,7 @@ const summary = computed(() => summaryOf(props.boardId))
 const title = computed(() => displayTitle(summary.value, typesById.value.get(summary.value?.typeId ?? '')))
 const session = shallowRef<TextSession | null>(null)
 const failed = ref(false)
+const resets = ref(0)
 const frames = shallowRef<FrameElement[]>([])
 const readFrames = (doc: Yjs.Doc) => (frames.value = readBoard(doc).filter((e): e is FrameElement => e.kind === 'frame'))
 const onUpdate = () => session.value && readFrames(session.value.doc)
@@ -36,6 +37,19 @@ onMounted(async () => {
     session.value = useReplica() ? await openText(props.boardId) : await openRemoteText(props.boardId)
     readFrames(session.value.doc)
     session.value.doc.on('update', onUpdate)
+    // A new document after a refused change: read and follow that one.
+    session.value.onReset?.(() => {
+      const current = session.value
+      if (!current) return
+      readFrames(current.doc)
+      current.doc.on('update', onUpdate)
+      resets.value++
+    })
+    // The board left the replica (made on this device, then refused).
+    session.value.onGone?.(() => {
+      session.value = null
+      failed.value = true
+    })
   } catch {
     failed.value = true
   }
@@ -71,7 +85,7 @@ const open = () => openObject(props.boardId)
     <!-- A still picture of the board: a double click opens it. -->
     <div class="relative h-80 max-md:h-60" @dblclick="open">
       <div v-if="session" class="pointer-events-none absolute inset-0">
-        <WhiteboardCanvas :doc="session.doc" :board-id="boardId" readonly embedded :focus="frameId" />
+        <WhiteboardCanvas :key="resets" :doc="session.doc" :board-id="boardId" readonly embedded :focus="frameId" />
       </div>
       <div v-else class="grid h-full place-items-center text-sm text-ink-faint">{{ failed ? t('object.boardNeedsConnection') : t('object.boardOpening') }}</div>
     </div>

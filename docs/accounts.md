@@ -29,7 +29,8 @@ How viewers are held to reading, on the server (deny by default):
 
 - **The store** (`Store.writeAccess`, answered by `NodeStore` from `space_members`) checks every
   write a user makes before anything of it is written: owners and editors write, viewers only
-  writes that change nothing but comments on an existing object (no other field, no rich text),
+  writes that change their comments on an existing object and nothing else (no other field, not
+even one written empty, no rich text; a write that changes nothing is refused too),
   anyone else nothing. It covers every path that writes as the request's user: REST routes, sync
   pushes (a refused change is answered with its reason and the others still apply), Yjs text
   updates, the MCP, captures and Telegram, templates, the trash. Writes nobody made (purges,
