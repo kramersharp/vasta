@@ -200,6 +200,18 @@ describe('query tool: groups and nested filters', () => {
     ])
     await expect(call('query', { types: ['Book'], groupBy: 'Notes' })).rejects.toThrow('cannot be grouped')
   })
+
+  it('gives the fields asked for with each grouped object, and pages only lists without groups', async () => {
+    const { call } = await setup()
+    const grouped = await call('query', { types: ['Book'], groupBy: 'Genre', sort: [{ field: 'Rating', direction: 'desc' }], fields: ['Rating'] })
+    expect(grouped.groups.map((g: { value: string | null; objects: { title: string; properties?: Record<string, unknown> }[] }) => [g.value, g.objects.map((o) => [o.title, o.properties?.Rating])])).toEqual([
+      ['Sci-fi', [['Dune', 5], ['Foundation', 3]]],
+      ['Fantasy', [['The Hobbit', 4]]],
+      [null, [['Untitled', 1]]],
+    ])
+    await expect(call('query', { types: ['Book'], groupBy: 'Genre', fields: ['Nope'] })).rejects.toThrow('unknown field "Nope"')
+    await expect(call('query', { types: ['Book'], groupBy: 'Genre', offset: 1 })).rejects.toThrow('offset pages results without groupBy')
+  })
 })
 
 // A view the user saved in the app: Books by Herbert, tagged Secret or Work.

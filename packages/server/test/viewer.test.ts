@@ -486,7 +486,18 @@ describe('viewer role', () => {
       const result = await call(name, args)
       expect([name, result.isError]).toEqual([name, true])
     }
+    // The tools of the agent formulas and saved views branches: refused as a viewer's, before anything else.
+    for (const [name, args] of [
+      ['update_type', { type: 'Page', space: 's', properties: [{ name: 'Words', kind: 'formula', formula: 'length({title})' }] }],
+      ['create_view', { type: 'Page', space: 's', name: 'Mine' }],
+      ['update_view', { type: 'Page', space: 's', view: 'Mine', name: 'Theirs' }],
+      ['suggest_agent_instructions', { instructions: 'Read the handbook first', space: 's' }],
+    ] as const) {
+      const result = await call(name, args)
+      expect([name, result.isError, result.content[0]!.text]).toEqual([name, true, expect.stringContaining('your role there is viewer')])
+    }
     expect(snapshot(store)).toBe(before)
+    for (const [name, args] of [['list_views', { type: 'Page', space: 's' }], ['get_agent_settings', { space: 's' }]] as const) expect([name, (await call(name, args)).isError]).toEqual([name, undefined])
     const commented = await call('add_comment', { id: page.id, text: 'Looks right' })
     expect(commented.isError).toBeFalsy()
     expect(commentsOf(store.getObject(page.id)!).map((c) => [c.author, c.text])).toEqual([[viewer.user.id, 'Looks right']])
