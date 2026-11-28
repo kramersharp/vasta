@@ -6,6 +6,16 @@ GitHub release page.
 
 ## Unreleased
 
+### Fixed
+
+- **Agents: related objects follow the agent settings.** What `get_object`, `query`, `get_board`
+  and `list_inbox` show of other objects (relations, formula values, embedded objects, board
+  cards, and query filters and sorts that read through a relation) now leaves out objects in the
+  trash, in spaces the token's user is not a member of, and those hidden from agents.
+- **Agents: `capture` keeps out of a daily note hidden from agents**, as `write_daily_note` does,
+  and both refuse when today's note does not exist yet and its default template would give it a
+  tag hidden from agents.
+
 ## 0.14.0 (2026-11-24)
 
 ### Added

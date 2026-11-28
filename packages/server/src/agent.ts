@@ -368,9 +368,31 @@ export class AgentTools {
     return !!space && !space.agents?.hidden && !hiddenByTags(object, this.hiddenTags(object.spaceId))
   }
 
+  /**
+   * Whether the user reaches an object and agents may see it: in one of the user's spaces, not in
+   * the trash, not hidden. Everything an object shows of others (relations, formulas, embeds,
+   * cards) goes through this, as `object()` does for the object itself.
+   */
+  private reachable(object: Pick<ObjectSummary, 'id' | 'spaceId' | 'tagIds' | 'deletedAt'>) {
+    return !object.deletedAt && this.options.accounts.canUse(this.options.user.id, object.spaceId) && this.visible(object)
+  }
+
   private visibleId = (id: Id) => {
     const summary = this.store.getObjectSummaries([id])[0]
-    return !!summary && this.visible(summary)
+    return !!summary && this.reachable(summary)
+  }
+
+  /** The title of an object agents may see; undefined for one they may not (or that is gone). */
+  private visibleTitle = (id: Id) => {
+    const summary = this.store.getObjectSummaries([id])[0]
+    return summary && this.reachable(summary) ? summary.title : undefined
+  }
+
+  /** How a card or an ingredient names an object: its title, "(deleted)" when gone or trashed, else "(hidden)". */
+  private labelOf(id: Id) {
+    const summary = this.store.getObjectSummaries([id])[0]
+    if (!summary || summary.deletedAt) return '(deleted)'
+    return this.reachable(summary) ? summary.title : '(hidden)'
   }
 
   private type(spaceId: Id, query: string): ObjectType {
@@ -382,7 +404,7 @@ export class AgentTools {
   /** An object the user can reach (not in the trash) and agents may see; `write`: and change. */
   private object(id: Id, write = false): ObjectRecord {
     const object = this.store.getObject(id)
-    if (!object || object.deletedAt || !this.options.accounts.canUse(this.options.user.id, object.spaceId) || !this.visible(object)) throw new AgentError(`no object ${id}`)
+    if (!object || !this.reachable(object)) throw new AgentError(`no object ${id}`)
     if (write) this.writable(object.spaceId)
     return object
   }
@@ -674,19 +696,19 @@ export class AgentTools {
   getObject(id: Id) {
     const object = this.object(id)
     const type = this.store.getType(object.typeId)
-    const titles = (ids: Id[]) => ids.filter(this.visibleId).map((i) => ({ id: i, title: this.titleOf(i) ?? '' }))
+    const titles = (ids: Id[]) => ids.filter(this.visibleId).map((i) => ({ id: i, title: this.visibleTitle(i) ?? '' }))
     const properties: Record<string, unknown> = {}
     const text: Record<string, string> = {}
     const types = new Map(this.store.listTypes(object.spaceId).map((t) => [t.id, t]))
     for (const def of type?.properties ?? []) {
       if (def.kind === 'formula') {
-        const related = (id: Id) => this.store.getObjectSummaries([id]).find((o) => o.spaceId === object.spaceId)
+        const related = (id: Id) => this.store.getObjectSummaries([id]).find((o) => o.spaceId === object.spaceId && this.reachable(o))
         const value = evaluateFormula(object, def, { types, related, personName: (id) => this.store.getUser(id)?.name, ...this.context() })
         if (value.kind !== 'empty') properties[def.name] = formulaOutput(value, this.captures.timeZone)
         continue
       }
       if (def.kind === 'rich-text') {
-        const markdown = docToMarkdown(object.content[def.id], { titleOf: this.titleOf })
+        const markdown = docToMarkdown(object.content[def.id], { titleOf: this.visibleTitle })
         if (markdown.trim()) text[def.name] = markdown
         continue
       }
@@ -780,7 +802,7 @@ export class AgentTools {
     switch (element.kind) {
       case 'card': {
         const fields = element.fields?.length ? { fields: element.fields.map((f) => this.propertyName(element.objectId, f) ?? f) } : {}
-        const title = this.titleOf(element.objectId) === undefined ? '(deleted)' : this.visibleId(element.objectId) ? this.titleOf(element.objectId)! : '(hidden)'
+        const title = this.labelOf(element.objectId)
         return { ...base, object: { id: element.objectId, title }, ...(element.view ? { view: element.view } : {}), ...fields }
       }
       case 'text':
@@ -813,8 +835,11 @@ export class AgentTools {
   getBoard(id: Id, format: 'elements' | 'canvas' | 'mermaid' = 'elements') {
     const object = this.whiteboard(id)
     const elements = readBoard(this.store.loadText(id) ?? new Y.Doc())
-    if (format === 'mermaid') return { id: object.id, title: object.title, mermaid: boardToMermaid(elements, this.titleOf) }
-    if (format === 'canvas') return boardToJsonCanvas(elements, (objectId) => (this.titleOf(objectId) !== undefined ? { title: this.titleOf(objectId)!, url: this.url(objectId) } : undefined))
+    if (format === 'mermaid') return { id: object.id, title: object.title, mermaid: boardToMermaid(elements, (objectId) => this.visibleTitle(objectId) ?? this.labelOf(objectId)) }
+    if (format === 'canvas') return boardToJsonCanvas(elements, (objectId) => {
+        const title = this.visibleTitle(objectId)
+        return title !== undefined ? { title, url: this.url(objectId) } : undefined
+      })
     const all = new Map(elements.map((e) => [e.id, e]))
     return {
       id: object.id,
@@ -988,13 +1013,24 @@ export class AgentTools {
     return note && this.visible(note) ? { day, ...this.getObject(note.id) } : { day, id: null }
   }
 
+  /**
+   * Refuse a write into a day's note agents may not see: the note there is hidden, or, when there
+   * is none yet, the type's default template would make it with a hidden tag.
+   */
+  private assertDailyNoteVisible(spaceId: Id, day: string) {
+    const typeId = builtinTypeId(spaceId, 'daily-note')
+    const existing = this.store.findObjectOnDay(typeId, day)
+    const template = existing ? undefined : defaultTemplate(this.store.listTemplates(spaceId), typeId)
+    const hidden = existing ? !this.visible(existing) : !!template && hiddenByTags({ id: template.id, tagIds: template.tagIds }, this.hiddenTags(spaceId))
+    if (hidden) throw new AgentError(`the daily note of ${day} is hidden from agents`)
+  }
+
   writeDailyNote(markdown: string, spaceQuery?: string, day = this.captures.today()) {
     if (!isValidDay(day)) throw new AgentError('day must be YYYY-MM-DD')
     const blocks = this.doc(markdown).content
     if (!blocks.some((block) => block.type !== 'paragraph' || block.content?.length)) throw new AgentError('daily note text is required')
     const space = this.space(spaceQuery, true)
-    const existing = this.store.findObjectOnDay(builtinTypeId(space.id, 'daily-note'), day)
-    if (existing && !this.visible(existing)) throw new AgentError(`the daily note of ${day} is hidden from agents`)
+    this.assertDailyNoteVisible(space.id, day)
     const note = writeDailyText(this.store, space.id, day, this.options.now(), blocks)
     this.changed(note)
     return { day, ...this.getObject(note.id) }
@@ -1029,7 +1065,7 @@ export class AgentTools {
         : {}),
       ...(options.sort?.length ? { sort: options.sort.map((r) => ({ field: field(r.field).path, direction: r.direction ?? 'asc' })) } : {}),
     }
-    const rows = querySpace(this.store, space.id, { query, today: this.captures.today(), timeZone: this.captures.timeZone, me: this.options.user.id, people: this.store.people(space.id) }, this.options.now())
+    const rows = querySpace(this.store, space.id, { query, today: this.captures.today(), timeZone: this.captures.timeZone, me: this.options.user.id, people: this.store.people(space.id), canSee: (o) => this.reachable(o) }, this.options.now())
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500)
     const seen = rows.filter((o) => this.visible(o))
     return { total: seen.length, objects: seen.slice(0, limit).map((o) => this.summary(o)) }
@@ -1054,8 +1090,8 @@ export class AgentTools {
       channel: item.channel,
       done: item.done,
       dailyNoteId: item.noteId,
-      text: docToMarkdown({ type: 'doc', content: item.content }, { titleOf: this.titleOf }),
-      objects: item.objectIds.filter(this.visibleId).map((id) => ({ id, title: this.titleOf(id) ?? '' })),
+      text: docToMarkdown({ type: 'doc', content: item.content }, { titleOf: this.visibleTitle }),
+      objects: item.objectIds.filter(this.visibleId).map((id) => ({ id, title: this.visibleTitle(id) ?? '' })),
     }))
   }
 
@@ -1326,11 +1362,11 @@ export class AgentTools {
     const facts = recipeFacts(object, lookup)
     return {
       nutrition: {
-        ingredients: recipeIngredients(object).map((i) => ({ id: i.id, title: this.titleOf(i.id) ?? '(deleted)', grams: i.grams })),
+        ingredients: recipeIngredients(object).map((i) => ({ id: i.id, title: this.labelOf(i.id), grams: i.grams })),
         grams: facts.grams,
         ...(facts.per100 ? { per100g: facts.per100 } : {}),
         ...(facts.servingGrams ? { servingGrams: facts.servingGrams } : {}),
-        ...(facts.missing.length ? { missingData: facts.missing.map((id) => this.titleOf(id) ?? id) } : {}),
+        ...(facts.missing.length ? { missingData: facts.missing.map((id) => this.labelOf(id)) } : {}),
       },
     }
   }
@@ -1461,6 +1497,7 @@ export class AgentTools {
   /** A note into today's daily note, like the quick capture (links in it are saved as weblinks). */
   async capture(input: { text: string; space?: string }) {
     const space = this.space(input.space, true)
+    this.assertDailyNoteVisible(space.id, this.captures.today())
     const result = await this.captures.note({ text: input.text, spaceId: space.id, channel: 'agent' })
     return { dailyNoteId: result.dailyNote!.id, url: this.url(result.dailyNote!.id), objects: result.objects.map((o) => ({ id: o.id, title: o.title })) }
   }
@@ -1561,9 +1598,14 @@ export class AgentTools {
   /** A rule agents may see: in a space they see, about an object they see, showing a tag or query they see. */
   private reminderVisible(rule: InsistentRule) {
     if (!this.visibleSpaces().some((s) => s.id === rule.spaceId)) return false
-    if (rule.objectId && !this.visibleId(rule.objectId)) return false
+    // A reminder about an object in the trash still shows (the user may restore the object).
+    const seen = (id: Id) => {
+      const summary = this.store.getObjectSummaries([id])[0]
+      return !!summary && this.reachable({ ...summary, deletedAt: undefined })
+    }
+    if (rule.objectId && !seen(rule.objectId)) return false
     if (rule.content.kind === 'tag' && this.hiddenTags(rule.spaceId).has(rule.content.tagId)) return false
-    if (rule.content.kind === 'query' && !this.visibleId(rule.content.queryId)) return false
+    if (rule.content.kind === 'query' && !seen(rule.content.queryId)) return false
     return true
   }
 

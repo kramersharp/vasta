@@ -167,6 +167,71 @@ describe('MCP endpoint', () => {
     await expect(call('update_object', { id: dune.id, properties: { score: 3 } })).rejects.toThrow('computed by a formula')
   })
 
+  it('refuses captures and daily note writes into a daily note hidden from agents', async () => {
+    const { store, call, app } = await setup()
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    await call('create_object', { type: 'Page', title: 'Diary', tags: ['private'] })
+    const tag = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'private')!
+    expect((await owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hiddenTagIds: [tag.id] }) })).status).toBe(200)
+    const daily = store.listTypes('s').find((t) => t.system === 'daily-note')!
+    // Today's note does not exist yet, and the default template would make it with the hidden tag.
+    store.putObject(newObject(daily, { title: 'Day', tagIds: [tag.id], template: { kind: 'template', name: 'Day', default: true } }, 'day-template', AT))
+    await expect(call('capture', { text: 'Buy milk' })).rejects.toThrow('hidden from agents')
+    await expect(call('write_daily_note', { markdown: 'More' })).rejects.toThrow('hidden from agents')
+    expect(store.findObjectOnDay(daily.id, '2026-10-19')).toBeUndefined()
+    // Today's note exists, with the hidden tag.
+    const body = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Private' }] }] }
+    store.putObject(newObject(daily, { title: '2026-10-19', date: { start: '2026-10-19T00:00:00.000Z', resolution: 'day' }, tagIds: [tag.id], content: { body } as never }, 'today-note', AT))
+    const before = JSON.stringify(store.getObject('today-note')!.content)
+    await expect(call('capture', { text: 'Buy milk' })).rejects.toThrow('hidden from agents')
+    await expect(call('write_daily_note', { markdown: 'More' })).rejects.toThrow('hidden from agents')
+    expect(JSON.stringify(store.getObject('today-note')!.content)).toBe(before)
+  })
+
+  it('shows nothing of hidden, trashed or other spaces’ objects through the objects agents see', async () => {
+    const { call, store, app } = await setup()
+    const book = store.getType('book')!
+    store.putType({
+      ...book,
+      properties: [...book.properties, { id: 'by', kind: 'formula', name: 'By', expression: '{author}' }, { id: 'byTitle', kind: 'formula', name: 'By title', expression: '{author.title}' }],
+    })
+    const hidden = await call('create_object', { type: 'Page', title: 'Hidden Author', tags: ['secret'] })
+    const trashed = await call('create_object', { type: 'Page', title: 'Trashed Author' })
+    await call('create_object', { type: 'Page', title: 'Aaron' })
+    store.putObject({ id: 'outsider', spaceId: 'x', typeId: store.listTypes('x').find((t) => t.system === 'page')!.id, title: 'Outsider', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, createdAt: AT, updatedAt: AT })
+    const dune = await call('create_object', { type: 'Book', title: 'Dune', properties: { Author: 'Hidden Author' }, markdown: `Read with\n\n![Hidden Author](vasta://o/${hidden.id})` })
+    const emma = await call('create_object', { type: 'Book', title: 'Emma', properties: { Author: 'Trashed Author' } })
+    await call('create_object', { type: 'Book', title: 'Zed', properties: { Author: 'Aaron' } })
+    store.putObject(newObject(store.getType('book')!, { title: 'Ubik', props: { author: { kind: 'relation', value: ['outsider'] } } }, 'ubik', AT))
+    const board = await call('create_object', { type: 'Whiteboard', title: 'Reading' })
+    await call('edit_board', { id: board.id, add: [{ kind: 'card', object: hidden.id }, { kind: 'card', object: trashed.id }] })
+    expect((await call('get_object', { id: dune.id })).properties).toMatchObject({ Author: [{ title: 'Hidden Author' }], 'By title': 'Hidden Author' })
+
+    await call('trash_object', { id: trashed.id })
+    const owner = asUser(app, store, { username: 'owner', spaces: ['s'] })
+    const secret = store.listObjects(store.listTypes('s').find((t) => t.system === 'tag')!.id).find((t) => t.title === 'secret')!
+    await owner.request('/api/spaces/s/agents', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ hiddenTagIds: [secret.id] }) })
+
+    // Relations, formulas and embeds of a visible object do not reach what agents may not see.
+    for (const id of [dune.id, emma.id, 'ubik']) {
+      const object = await call('get_object', { id })
+      expect(JSON.stringify(object)).not.toMatch(/Hidden Author|Trashed Author|Outsider/)
+      expect(object.properties?.By).toBeUndefined()
+      expect(object.properties?.['By title']).toBeUndefined()
+    }
+    // Nor do query filters and sorts on formulas and related fields.
+    const titles = async (args: Record<string, unknown>) => (await call('query', { types: ['Book'], ...args })).objects.map((o: { title: string }) => o.title)
+    expect(await titles({ where: [{ field: 'By title', operator: 'contains', value: 'hidden' }] })).toEqual([])
+    expect(await titles({ where: [{ field: 'Author.Title', operator: 'contains', value: 'hidden' }] })).toEqual([])
+    expect(await titles({ where: [{ field: 'By', operator: 'contains', value: 'trashed' }] })).toEqual([])
+    expect((await titles({ sort: [{ field: 'By title', direction: 'desc' }] }))[0]).toBe('Zed')
+    // Nor a board's cards.
+    const elements = (await call('get_board', { id: board.id })).elements.map((e: { object?: { title: string } }) => e.object?.title)
+    expect(elements).toEqual(['(hidden)', '(deleted)'])
+    expect(JSON.stringify(await call('get_board', { id: board.id, format: 'mermaid' }))).not.toMatch(/Hidden Author|Trashed Author/)
+    expect(JSON.stringify(await call('get_board', { id: board.id, format: 'canvas' }))).not.toMatch(/Hidden Author|Trashed Author/)
+  })
+
   it('sets and clears covers, pins and unpins, and writes a daily note only on demand', async () => {
     const { call } = await setup()
     const object = await call('create_object', { type: 'Page', title: 'Covered', coverUrl: 'https://example.com/cover.png' })
