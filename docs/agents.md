@@ -105,7 +105,9 @@ Settings › Agents (owners of the space change it) holds, per space:
 - **Hide this space**: agents do not see it at all (for every member's tokens).
 - **Hidden tags**: objects with one of these tags, or a tag nested under one, never show up for
   agents: not in `search`, `query`, backlinks, the inbox, boards or `recall`, and `get_object` says
-  there is no such object.
+  there is no such object. Nor through the objects agents do see: a relation, a formula, an
+  embedded object or a board card that points at one leaves it out (a card shows "(hidden)"), as
+  it does objects in the trash and in spaces the user is not a member of.
 
 A type's **description** (its settings) is the user's own note on how its objects are written;
 agents get it in `list_types` and as `typeDescription` in `get_object`. Any property, built-in
