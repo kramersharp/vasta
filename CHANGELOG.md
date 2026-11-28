@@ -6,6 +6,13 @@ GitHub release page.
 
 ## Unreleased
 
+### Fixed
+
+- **Import checks the ids of moved notes.** Rows whose ids already belong to another space are
+  refused, and a stored row never changes space.
+- **Sync keeps refused changes out of the server's clock.** A change the server refuses no longer
+  moves its clock forward.
+
 ## 0.14.0 (2026-11-24)
 
 ### Added

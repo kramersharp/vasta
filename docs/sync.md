@@ -121,7 +121,8 @@ over HTTP). A text update is refused when it does not decode, is larger than 8 M
 changes the server never received (`pull first`). Otherwise every field whose HLC is newer than
 the stored one is taken; `lost` names the others, whose newer values come with the next pull. A
 push applies exactly what it carries: cascades (a type's objects going to the trash with it) are
-the device's job, and its store does them locally.
+the device's job, and its store does them locally. The server's clock takes the HLCs of a change
+only once the change is written (`check` first, `receive` after), so a refused change never moves it.
 
 **`POST /api/sync/text`** `{ "protocol": 2, "objects": { "<id>": "<state vector, base64; empty for
 all of it>" } }` (at most 1000) → `{ "protocol": 2, "objects": { "<id>": "<update, base64>" } }`:

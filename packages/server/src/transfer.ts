@@ -31,6 +31,7 @@ export const MAX_IMPORT_BYTES = 2 * BATCH_CHARS
 /**
  * Write a batch for `userId`. A new space becomes theirs (owner); rows of a space that exists must
  * be in one they own, so a batch sent again (a migration resumed) overwrites what the first wrote.
+ * A row whose id is already in another space (or was, deleted for good) is refused.
  * Run it outside any actor (actor.ts): the rows keep their authors, and make no activity or
  * notifications.
  */
@@ -55,6 +56,10 @@ export function importRows(store: NodeStore, userId: Id, batch: ImportBatch, now
       }
       const spaceId = (row.record as { spaceId?: Id }).spaceId
       if (!spaceId || !owns(spaceId)) throw new ImportError(`${row.table} ${row.id} is not in a space of yours`)
+      // Ids are kept, so a row can only land where a row with its id is (or was), if anywhere.
+      const existing = store.syncRow(row.table, row.id)
+      const at = existing ? existing.spaceId : store.tombstoneSpaceId(row.table, row.id)
+      if (at !== undefined && at !== spaceId) throw new ImportError(`${row.table} ${row.id} is in another space`)
       if (row.table === 'types') store.putType(row.record as SyncRecords['types'], clock)
       else if (row.table === 'calendar_sources') store.putCalendarSource(row.record as SyncRecords['calendar_sources'], batch.calendarPasswords?.[row.id], clock)
       else {

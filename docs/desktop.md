@@ -96,7 +96,8 @@ does the rest (`Migration` in `packages/server/src/transfer.ts`, `POST /api/migr
    trash included) with its id and clocks, and each object's Yjs text, in batches of up to 4 MB to
    `POST /api/import`. The local user's id becomes the new account's (authors, people in
    properties). The server writes them as nobody (`outsideActor`): no activity entries, no
-   notifications. A new space becomes the user's; rows of a space someone else has are refused.
+   notifications. A new space becomes the user's; rows of a space someone else has, or with the
+   id of a row in another space, are refused.
 4. **Moves the files** the server lacks (`POST /api/import/media` asks which,
    `PUT /api/import/media/:key` sends each; the server checks the bytes against the key).
 

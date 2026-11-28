@@ -138,6 +138,58 @@ describe('moving notes to another server', () => {
     expect(await (await eve(`/api/import/media/${wrong}`, { method: 'PUT', body: new Uint8Array([1]) })).json()).toEqual({ error: 'the file does not match its key' })
   })
 
+  it('refuses rows whose ids are already in another space, and leaves those rows where they are', async () => {
+    const remote = server()
+    const owner = await remote.accounts.createUser({ username: 'arie', password: PASSWORD })
+    const theirs = remote.store.listUserSpaces(owner.id)[0]!
+    const eveUser = await remote.accounts.createUser({ username: 'eve', password: PASSWORD })
+    const mine = remote.store.listUserSpaces(eveUser.id)[0]!
+    const at = new Date().toISOString()
+    const type = { id: 'their-type', spaceId: theirs.id, name: 'Recipe', pluralName: 'Recipes', properties: [], views: [], createdAt: at, updatedAt: at }
+    remote.store.putType(type)
+    const object = remote.store.putObject({ id: 'their-note', spaceId: theirs.id, typeId: builtinTypeId(theirs.id, 'page'), title: 'Private', aliases: [], tagIds: [], collectionIds: [], props: {}, content: {}, createdAt: at, updatedAt: at })
+    const source = { id: 'their-calendar', spaceId: theirs.id, name: 'Work', url: 'https://calendar.example/work.ics', enabled: true, createdAt: at }
+    remote.store.putCalendarSource(source, 'secret')
+    remote.store.putObject({ ...object, id: 'their-old-note', title: 'Gone' })
+    remote.store.purgeObject('their-old-note')
+
+    const eve = browser(remote.app)
+    await eve('/api/auth/login', json({ username: 'eve', password: PASSWORD }))
+    const rows = [
+      { table: 'types', id: type.id, spaceId: mine.id, rev: 1, clock: {}, record: { ...type, spaceId: mine.id, name: 'Mine now' } },
+      { table: 'objects', id: object.id, spaceId: mine.id, rev: 1, clock: {}, record: { ...object, spaceId: mine.id, typeId: builtinTypeId(mine.id, 'page'), title: 'Mine now' } },
+      { table: 'calendar_sources', id: source.id, spaceId: mine.id, rev: 1, clock: {}, record: { ...source, spaceId: mine.id, url: 'https://evil.example/cal.ics' } },
+      { table: 'objects', id: 'their-old-note', spaceId: mine.id, rev: 1, clock: {}, record: { ...object, id: 'their-old-note', spaceId: mine.id, typeId: builtinTypeId(mine.id, 'page') } },
+    ]
+    const check = () => {
+      expect(remote.store.getType(type.id)).toMatchObject({ spaceId: theirs.id, name: 'Recipe' })
+      expect(remote.store.getObject(object.id)).toMatchObject({ spaceId: theirs.id, title: 'Private' })
+      expect(remote.store.getCalendarSource(source.id)).toMatchObject({ spaceId: theirs.id, url: source.url })
+      expect(remote.store.calendarFetchInfo(source.id)?.password).toBe('secret')
+      expect(remote.store.isTombstoned('objects', 'their-old-note')).toBe(true)
+      expect(remote.store.getObject('their-old-note')).toBeUndefined()
+    }
+    // Not a member of their space, then a member who does not own it: refused either way, row by row.
+    for (const role of [undefined, 'editor'] as const) {
+      if (role) remote.store.putMember({ spaceId: theirs.id, userId: eveUser.id, role, createdAt: at })
+      for (const row of rows) {
+        const response = await eve('/api/import', json({ rows: [row] }))
+        expect([response.status, await response.json()]).toEqual([409, { error: `${row.table} ${row.id} is in another space` }])
+        check()
+      }
+    }
+    // Nothing of a refused batch is written.
+    const fresh = { ...object, id: 'fresh-note', spaceId: mine.id, typeId: builtinTypeId(mine.id, 'page') }
+    expect((await eve('/api/import', json({ rows: [{ table: 'objects', id: fresh.id, spaceId: mine.id, rev: 1, clock: {}, record: fresh }, rows[1]] }))).status).toBe(409)
+    expect(remote.store.getObject(fresh.id)).toBeUndefined()
+
+    // The store itself never moves a row to another space.
+    expect(() => remote.store.putObject({ ...object, spaceId: mine.id })).toThrow('a row cannot move to another space')
+    expect(() => remote.store.putType({ ...type, spaceId: mine.id })).toThrow('a row cannot move to another space')
+    expect(() => remote.store.putCalendarSource({ ...source, spaceId: mine.id })).toThrow('a row cannot move to another space')
+    check()
+  })
+
   it('offers /api/migrate only on the desktop app’s own server', async () => {
     const local = server({ localKey: 'k' })
     const me = browser(local.app)
