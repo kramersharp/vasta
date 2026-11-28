@@ -215,10 +215,14 @@ export class AccountService {
     this.store.deleteInvite(id)
   }
 
-  /** The invite a code opens, while it is valid. */
+  /**
+   * The invite a code opens, while it is valid: not expired, and its maker could still make it (the
+   * server's first account, an owner of the space it joins).
+   */
   invite(code: string): Invite | undefined {
     const invite = code ? this.store.findInvite(sha256(code)) : undefined
-    return invite && invite.expiresAt > this.now() ? invite : undefined
+    if (!invite || invite.expiresAt <= this.now() || !this.isServerAdmin(invite.createdBy)) return undefined
+    return !invite.spaceId || this.isOwner(invite.createdBy, invite.spaceId) ? invite : undefined
   }
 
   /** Make an account with an invite: the invite is used up, and the account joins its space. */
@@ -294,6 +298,7 @@ export class AccountService {
     const owners = members.filter((m) => m.role === 'owner')
     if (owners.length === 1 && owners[0]!.userId === userId) throw new AccountError('the last owner of a space cannot leave it')
     this.store.removeMember(spaceId, userId)
+    this.store.deleteSpaceInvites(userId, spaceId)
   }
 
   /** Add someone to a space by their exact username (there is no user search, so accounts are not listed). */
@@ -312,6 +317,8 @@ export class AccountService {
     const owners = this.store.listMembers(spaceId).filter((m) => m.role === 'owner')
     if (current === 'owner' && role !== 'owner' && owners.length === 1) throw new AccountError('a space needs at least one owner')
     this.share(spaceId, userId, role)
+    // Only owners invite into a space: what they made as one goes with it.
+    if (role !== 'owner') this.store.deleteSpaceInvites(userId, spaceId)
   }
 
   canUse(userId: Id, spaceId: Id | undefined): boolean {

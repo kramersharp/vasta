@@ -175,6 +175,40 @@ describe('accounts', () => {
     expect(accounts.listInvites()).toEqual([])
   })
 
+  it('drops the space invites of an owner who is no longer one', async () => {
+    const { accounts, store } = setup()
+    const arie = await accounts.createUser({ username: 'arie', password: PASSWORD })
+    const ana = await accounts.createUser({ username: 'ana', password: PASSWORD })
+    accounts.setRole('old', arie.id, 'owner')
+    accounts.share('old', ana.id, 'owner')
+    const asOwner = accounts.createInvite(arie.id, { spaceId: 'old', role: 'owner' })
+    const asEditor = accounts.createInvite(arie.id, { spaceId: 'old', role: 'editor' })
+    const plain = accounts.createInvite(arie.id)
+
+    // Another owner makes arie an editor: the invites into that space go, the others stay.
+    accounts.setRole('old', arie.id, 'editor')
+    for (const { code } of [asOwner, asEditor]) {
+      expect(accounts.invite(code)).toBeUndefined()
+      await expect(accounts.join(code, { username: 'mallory', password: PASSWORD })).rejects.toThrow('this invite is not valid any more')
+    }
+    expect(accounts.listInvites().map((i) => i.id)).toEqual([plain.invite.id])
+    expect(store.findUserByUsername('mallory')).toBeUndefined()
+
+    // An invite still stored when its maker is no longer an owner of the space opens nothing.
+    accounts.setRole('old', arie.id, 'owner')
+    const stale = accounts.createInvite(arie.id, { spaceId: 'old', role: 'owner' })
+    store.putMember({ spaceId: 'old', userId: arie.id, role: 'editor', createdAt: start })
+    expect(accounts.invite(stale.code)).toBeUndefined()
+    await expect(accounts.join(stale.code, { username: 'mallory', password: PASSWORD })).rejects.toThrow('this invite is not valid any more')
+    expect(store.findUserByUsername('mallory')).toBeUndefined()
+
+    // Leaving the space drops them too.
+    accounts.setRole('old', arie.id, 'owner')
+    const left = accounts.createInvite(arie.id, { spaceId: 'old' })
+    accounts.unshare('old', arie.id)
+    expect(accounts.invite(left.code)).toBeUndefined()
+  })
+
   it('keeps users out of spaces they are not members of', async () => {
     const { app, store, accounts, feed } = setup()
     await accounts.createUser({ username: 'arie', password: PASSWORD })

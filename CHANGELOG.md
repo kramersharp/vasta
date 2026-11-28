@@ -12,6 +12,8 @@ GitHub release page.
   refused, and a stored row never changes space.
 - **Sync keeps refused changes out of the server's clock.** A change the server refuses no longer
   moves its clock forward.
+- **Space invites follow their maker's role.** An invite into a space opens only while the account
+  that made it is still an owner of the space, and goes away when they stop being one.
 
 ## 0.14.0 (2026-11-24)
 
