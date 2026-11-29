@@ -23,6 +23,7 @@ export const CHANNELS: { id: NagChannel; readonly label: string; icon: string; r
   { id: 'desktop', get label() { return t('reminders.channel.desktop') }, icon: 'ph:desktop', get hint() { return t('reminders.channel.desktopHint') } },
   { id: 'ntfy', get label() { return t('reminders.channel.ntfy') }, icon: 'ph:bell-ringing', get hint() { return t('reminders.channel.ntfyHint') } },
   { id: 'telegram', get label() { return t('reminders.channel.telegram') }, icon: 'ph:telegram-logo', get hint() { return t('reminders.channel.telegramHint') } },
+  { id: 'slack', get label() { return t('reminders.channel.slack') }, icon: 'ph:slack-logo', get hint() { return t('reminders.channel.slackHint') } },
   { id: 'popup', get label() { return t('reminders.channel.popup') }, icon: 'ph:app-window', get hint() { return t('reminders.channel.popupHint') } },
   { id: 'takeover', get label() { return t('reminders.channel.takeover') }, icon: 'ph:frame-corners', get hint() { return t('reminders.channel.takeoverHint') } },
 ]

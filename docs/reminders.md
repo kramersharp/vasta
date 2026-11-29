@@ -51,7 +51,7 @@ morning). Each one says:
   minutes, louder at each step, the screen at 45) or **Relentless** (every 5 minutes, Telegram at 10,
   the screen at 15). A style is a *ladder* (`REMINDER_STYLES` on the server, `STYLES` in
   web/src/lib/insistent.ts): steps minutes apart, each through some channels (phones and browsers,
-  the desktop notification, ntfy, Telegram, the **pop-up**, the **takeover**), urgent or not (ntfy
+  the desktop notification, ntfy, Telegram, Slack, the **pop-up**, the **takeover**), urgent or not (ntfy
   priority 5 instead of 4, Web Push notifications that stay until answered), repeated every few
   minutes until answered (or not: the pop-up and full screen stay until answered). "Custom" edits
   the steps.
@@ -81,6 +81,10 @@ Where it is answered:
 - **Telegram**: buttons under the message (Done, Snooze, Not today, which asks why with a reply), and
   a reply with the text answers a "type it" or "say it" reminder. Once answered, the buttons become
   one saying how.
+- **Slack**: no buttons and nothing to reply to (an incoming webhook cannot take answers without a
+  Slack app), only the link to the page. The signed links of ntfy and Web Push are left out on
+  purpose: a Slack channel is read by everyone in it, and Slack keeps its messages, so anyone there
+  could answer the reminder with one click. The page needs the user's session.
 - **The pop-up and the takeover** (desktop 0.10 and later, which connect with `?takeover=1`; the
   pop-up from 0.11, older apps take the screen instead): the server sends a `takeover` event, with
   `popup: true` for the pop-up (its page is `/remind/<id>?takeover=1&popup=1`, laid out tighter): the
@@ -145,6 +149,23 @@ Each user picks the channels in Settings › Reminders, stored in the database's
   feeds, an ntfy server on the local network needs `VASTA_ALLOW_PRIVATE_FETCH` (its host).
 - **Telegram**: the bot writes in the user's private chat with it, once their Telegram account is
   linked and the bot runs.
+- **Slack**: an [incoming webhook](https://api.slack.com/messaging/webhooks) (in Slack: Apps ›
+  Incoming Webhooks › Add to Slack, then pick the workspace's channel). Only an address
+  `https://hooks.slack.com/services/T…/B…/…` is taken (no other host, port, query or path), since
+  the server posts to it; it is kept like the ntfy token and never goes back to the app (the app
+  sees `slack: { hasWebhook: true }`; `slack: null` removes it). Each reminder is posted as JSON
+  (`{ text, blocks, unfurl_links: false, unfurl_media: false }`): the title as a header and its
+  lines, both `plain_text` (Slack parses neither: no `@here`, no links, no formatting from a title),
+  then a link the server makes: to the object (`/o/<id>`, "Open in Vasta"), a Reminder's page
+  (`/remind/<id>`, "Answer in Vasta"), or another site (a subscribed calendar's event), labelled
+  with its host (left out when longer than a block takes). `text`, what the notification shows, is escaped (`&`, `<`, `>`) with `@here`,
+  `@channel` and `@everyone` broken. Through `safeFetch` with a 10-second timeout and no redirect
+  followed; rate limited (429), it waits Slack's `Retry-After` once (5 seconds at most); a failure (Slack's status and its error code such as `no_service`, or the kind of
+  failure; never the address or anything that could repeat it) is reported by "Send a test" and
+  logged, and the other channels still go. Everyone in the channel sees the reminders: pick a
+  channel of your own. Plain reminders go to every channel set, Slack too; a Reminder reaches Slack
+  on the steps that name it. The built-in styles do not (so reminders saved before keep their
+  style): add Slack to a step with "Custom".
 - **Desktop app** (on by default): system notifications from Vasta for desktop 0.1.11 and later,
   while it runs, its window closed too. The app keeps its own connection to
   `GET /api/notifications` (Server-Sent Events, `notify` events; `DesktopListeners`,

@@ -96,7 +96,7 @@ export interface AppOptions {
   /** The Telegram bot, when it runs: its username, for the linking instructions in settings. */
   /** The Telegram bot: its @username once started, whether it runs, and the chats it listens in. */
   telegram?: { username: () => string | undefined; running?: boolean; channels?: ChannelSettings }
-  /** Habit, event and food reminders through ntfy, Telegram and the desktop app (Settings › Reminders). */
+  /** Habit, event and food reminders through ntfy, Telegram, Slack and the desktop app (Settings › Reminders). */
   reminders?: ReminderService
   /** Desktop apps listening for reminders on /api/events?desktop=1. */
   desktop?: DesktopListeners

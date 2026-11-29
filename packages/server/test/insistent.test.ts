@@ -40,7 +40,10 @@ function setup() {
   store.putObject(newObject(task, { title: 'Pay rent', props: { status: { kind: 'select', value: ['todo'] }, due: { kind: 'date', value: { start: '2026-10-20T14:00:00.000Z', resolution: 'time' } } } }, 'rent', AT))
 
   const ntfy: Record<string, any>[] = []
-  const fakeFetch = (async (_url: string, init?: RequestInit) => {
+  /** The address of each post, in the order of `ntfy`. */
+  const urls: string[] = []
+  const fakeFetch = (async (url: string, init?: RequestInit) => {
+    urls.push(url)
     ntfy.push(JSON.parse(String(init?.body)))
     return new Response('{}')
   }) as typeof fetch
@@ -71,7 +74,7 @@ function setup() {
       last = next
     }
   }
-  return { store, reminders, insistent: reminders.insistent, ntfy, telegram, settled, desktop, user, runTo, setNow: (iso: string) => (now = local(iso)), get now() { return now } }
+  return { store, reminders, insistent: reminders.insistent, ntfy, urls, telegram, settled, desktop, user, runTo, setNow: (iso: string) => (now = local(iso)), get now() { return now } }
 }
 
 const STEPS: LadderStep[] = [
@@ -82,6 +85,43 @@ const STEPS: LadderStep[] = [
 ]
 
 describe('insistent reminders', () => {
+  it('reaches Slack on the steps that name it, with the page link and never a signed answer link', async () => {
+    const t = setup()
+    const webhook = 'https://hooks.slack.com/services/' + ['T00000000', 'B00000000', 'XXXXXXXXXXXXXXXXXXXXXXXX'].join('/')
+    t.reminders.save('u', { slack: { webhook } })
+    await t.reminders.tick(t.now)
+    t.insistent.create(t.user, { objectId: 'ritual', steps: [{ after: 0, channels: ['ntfy'] }, { after: 15, channels: ['ntfy', 'slack'], urgent: true }], repeat: null })
+    await t.runTo('2026-10-20T09:00:30')
+    expect(t.urls).toEqual(['https://ntfy.sh'])
+    await t.runTo('2026-10-20T09:15:30')
+    expect(t.urls).toEqual(['https://ntfy.sh', 'https://ntfy.sh', webhook])
+    const slack = t.ntfy[2]!
+    const nag = t.insistent.openNags('u')[0]!
+    expect(slack.text).toBe('🚨 Escolher quem eu sou\nReminder 2 · Mark it done to stop this.')
+    expect(slack.blocks).toEqual([
+      { type: 'header', text: { type: 'plain_text', text: '🚨 Escolher quem eu sou', emoji: true } },
+      { type: 'section', text: { type: 'plain_text', text: 'Reminder 2 · Mark it done to stop this.', emoji: true } },
+      { type: 'section', text: { type: 'mrkdwn', text: `<https://notes.example/remind/${nag.id}|Answer in Vasta>` } },
+    ])
+    // ntfy carries the signed one-click answers; Slack, which everyone in the channel reads, does not.
+    expect(JSON.stringify(t.ntfy[1])).toContain('/api/remind/')
+    expect(JSON.stringify(slack)).not.toContain('/api/remind/')
+    expect(JSON.stringify(slack)).not.toContain('s=')
+    expect(slack).toMatchObject({ unfurl_links: false, unfurl_media: false })
+  })
+
+  it('keeps going through the other channels of a step when Slack fails', async () => {
+    const t = setup()
+    t.reminders.save('u', { slack: { webhook: 'https://hooks.slack.com/services/' + ['T00000000', 'B00000000', 'XXXXXXXXXXXXXXXXXXXXXXXX'].join('/') } })
+    await t.reminders.tick(t.now)
+    t.insistent.create(t.user, { objectId: 'ritual', steps: [{ after: 0, channels: ['slack', 'telegram'] }], repeat: null })
+    const failing = t.reminders as unknown as { options: { fetch: typeof fetch } }
+    failing.options.fetch = (async () => new Response('channel_is_archived', { status: 410 })) as typeof fetch
+    await t.runTo('2026-10-20T09:00:30')
+    expect(t.telegram).toHaveLength(1)
+    expect(t.insistent.openNags('u')).toHaveLength(1)
+  })
+
   it('repeats until answered, climbs its ladder, and is answered by doing the habit', async () => {
     const t = setup()
     await t.reminders.tick(t.now)

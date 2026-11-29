@@ -1,8 +1,8 @@
 // Reminders: a habit at its "Remind at" time while it is not done that day, timed events and tasks
 // a few minutes before they start, and, in spaces that track food, what is left of the day late in
 // it, the week's summary and meals with nothing logged. Sent to each user through ntfy (their
-// server and topic, a token if the topic is protected), the Telegram bot and/or the desktop apps
-// they have open (system notifications). Settings are per user, in the database's meta
+// server and topic, a token if the topic is protected), the Telegram bot, a Slack incoming webhook
+// and/or the desktop apps they have open (system notifications). Settings are per user, in the database's meta
 // (`reminders.<userId>`), changed in Settings › Reminders. The service looks every 30 seconds at
 // what fell due since it last looked; reminders missed while the server was down are not sent late.
 import {
@@ -87,6 +87,8 @@ export interface ReminderSettings {
   ntfy?: { server: string; topic: string; token?: string }
   /** Also to the user's Telegram chat with the bot. */
   telegram?: boolean
+  /** Also to a Slack channel, through an incoming webhook (the address is the secret: it never goes back to the app). */
+  slack?: { webhook: string }
   /** Also as system notifications in the desktop apps open (0.1.10 and later). */
   desktop?: boolean
   /** Fallback default for spaces without an override of their own: habits at their "Remind at" time. */
@@ -107,6 +109,8 @@ export interface ReminderSettings {
 export interface ReminderView {
   ntfy?: { server: string; topic: string; hasToken: boolean }
   telegram: boolean
+  /** A Slack webhook is set (its address stays on the server). */
+  slack?: { hasWebhook: true }
   desktop: boolean
   habits: boolean
   eventsBefore: number | null
@@ -131,6 +135,27 @@ const DEFAULT_FOOD: FoodReminders = { dayLeft: '18:00', week: { day: 0, at: '20:
 const DEFAULT_WORK: WorkNotifications = { assigned: true, mentioned: true, comments: true }
 const DEFAULTS: ReminderSettings = { habits: true, eventsBefore: 10, desktop: true, food: DEFAULT_FOOD, work: DEFAULT_WORK, quiet: null }
 const CLOCK = /^([01]\d|2[0-3]):[0-5]\d$/
+/**
+ * A Slack incoming webhook, and nothing else: https on hooks.slack.com, no port, user, query or
+ * fragment, `/services/T…/B…/<secret>`. Anything looser would let an account make the server post
+ * to an address of its choosing.
+ */
+const SLACK_WEBHOOK = /^https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{6,20}\/B[A-Z0-9]{6,20}\/[A-Za-z0-9]{16,64}$/
+
+/**
+ * The notification text of a Slack message (the blocks hold the message itself): &, < and >
+ * escaped, and @here, @channel and @everyone broken by a zero-width space, so a title can neither
+ * ping a channel nor make a link.
+ */
+const slackFallback = (text: string) =>
+  text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/@(here|channel|everyone)\b/gi, '@\u200b$1')
+
+/** Error codes Slack answers a webhook with (no_service, invalid_payload…): shown; any other body is not. */
+const SLACK_ERROR = /^[a-z][a-z_]{2,40}$/
 
 export class ReminderError extends Error {}
 
@@ -264,6 +289,7 @@ export class ReminderService {
     return {
       ...(settings.ntfy ? { ntfy: { server: settings.ntfy.server, topic: settings.ntfy.topic, hasToken: !!settings.ntfy.token } } : {}),
       telegram: !!settings.telegram,
+      ...(settings.slack?.webhook ? { slack: { hasWebhook: true as const } } : {}),
       desktop: !!settings.desktop,
       habits: settings.habits,
       eventsBefore: settings.eventsBefore,
@@ -280,7 +306,8 @@ export class ReminderService {
 
   /**
    * Change the settings; ntfy.token: a string sets it, '' clears it, absent keeps it. ntfy null
-   * turns ntfy off. With `spaceId`, automatic reminder settings (habits, tasks, events, food and
+   * turns ntfy off. slack.webhook sets the Slack incoming webhook (only a hooks.slack.com address);
+   * slack null removes it. With `spaceId`, automatic reminder settings (habits, tasks, events, food and
    * their styles) are saved for that space only.
    */
   save(
@@ -289,6 +316,7 @@ export class ReminderService {
       spaceId?: Id
       ntfy?: { server?: string; topic?: string; token?: string } | null
       telegram?: boolean
+      slack?: { webhook?: string } | null
       desktop?: boolean
       habits?: boolean
       habitsStyle?: AutoReminderStyle
@@ -312,6 +340,13 @@ export class ReminderService {
       next.ntfy = { server, topic, ...(token ? { token } : {}) }
     }
     if (input.telegram !== undefined) next.telegram = input.telegram
+    if (input.slack === null) delete next.slack
+    else if (input.slack && input.slack.webhook !== undefined) {
+      const webhook = typeof input.slack.webhook === 'string' ? input.slack.webhook.trim() : ''
+      // The message never repeats what was typed: it may be a secret pasted in the wrong field.
+      if (!SLACK_WEBHOOK.test(webhook)) throw new ReminderError('the Slack address must be an incoming webhook: https://hooks.slack.com/services/T…/B…/…')
+      next.slack = { webhook }
+    }
     if (input.desktop !== undefined) next.desktop = !!input.desktop
 
     const checkLead = (value: number | null, label: string) => {
@@ -389,7 +424,7 @@ export class ReminderService {
     const user = this.store.getUser(userId)
     if (!user) throw new ReminderError('unknown user')
     const results = await this.deliver(user, this.settings(userId), { key: `test:${this.now()}`, title: 'Vasta reminders work', message: 'Habits, events and food will remind you here.', tag: 'white_check_mark', kind: 'test' })
-    if (!results.length) throw new ReminderError('set up ntfy, Telegram, the desktop app or notifications on a device first')
+    if (!results.length) throw new ReminderError('set up ntfy, Telegram, Slack, the desktop app or notifications on a device first')
     return results
   }
 
@@ -432,7 +467,7 @@ export class ReminderService {
           console.error(`Auto reminder of ${user.username}:`, error)
         }
       }
-      if (!settings.ntfy && !settings.telegram && !settings.desktop && !this.options.push?.devices(user.id).length) continue
+      if (!settings.ntfy && !settings.telegram && !settings.slack && !settings.desktop && !this.options.push?.devices(user.id).length) continue
       for (const reminder of plain) {
         const key = `${user.id}:${reminder.key}`
         if (this.sent.has(key)) continue
@@ -676,6 +711,14 @@ export class ReminderService {
         failed.push(`telegram: ${(error as Error).message}`)
       }
     }
+    if (wants('slack') && settings.slack) {
+      try {
+        // Only the page (it needs a session), never the signed answer links: see postSlack.
+        await this.postSlack(settings.slack.webhook, { title: `${delivery.urgent ? '🚨' : '⏰'} ${delivery.title}`, message: delivery.message, ...(delivery.url ? { url: delivery.url } : {}), label: 'Answer in Vasta' })
+      } catch (error) {
+        failed.push(`slack: ${(error as Error).message}`)
+      }
+    }
     const notification = { key: delivery.key, title: delivery.title, message: delivery.message, ...(delivery.url ? { url: delivery.url } : {}) }
     // The desktop app's own window: over the whole screen (takeover) or floating over everything (popup).
     const window = wants('takeover') || wants('popup')
@@ -700,6 +743,79 @@ export class ReminderService {
     if (!nag.outcome || !this.options.telegramDone) return
     const how = { ok: '✓ Seen', done: '✓ Done', typed: '✓ Done', said: '✓ Said', skipped: `↷ Not today${nag.reason ? `: ${nag.reason}` : ''}`, escaped: '↷ Skipped', ignored: '· Missed' }[nag.outcome]
     for (const message of nag.telegram ?? []) void this.options.telegramDone(message.chat, message.message, how).catch(() => {})
+  }
+
+  /**
+   * A message to a Slack incoming webhook: the title as a header, the lines, and a link to the page.
+   * The user's text goes only in plain_text blocks, which Slack never parses (no mentions, links or
+   * formatting); only the link, which the server makes, is mrkdwn. A webhook without a Slack app
+   * cannot carry buttons, and the signed answer links of ntfy and Web Push stay out of it on
+   * purpose, since everyone in the channel (and Slack's link previews) could answer with them; the
+   * page needs the user's session. Errors never carry the address (it is the secret): only Slack's
+   * status, its error code, or what kind of failure it was.
+   */
+  private async postSlack(webhook: string, content: { title: string; message: string; url?: string; label: string }) {
+    const blocks: Record<string, unknown>[] = [{ type: 'header', text: { type: 'plain_text', text: content.title.slice(0, 150), emoji: true } }]
+    if (content.message.trim()) blocks.push({ type: 'section', text: { type: 'plain_text', text: content.message.slice(0, 3000), emoji: true } })
+    const link = this.slackLink(content.url, content.label)
+    if (link) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: link } })
+    const text = slackFallback([content.title, content.message].filter((line) => line.trim()).join('\n')).slice(0, 3000)
+    const body = JSON.stringify({ text, blocks, unfurl_links: false, unfurl_media: false })
+    const post = () =>
+      (this.options.fetch ?? safeFetch)(webhook, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+        // A webhook answers itself: a redirect would send the reminder somewhere else.
+        redirect: 'error',
+        signal: AbortSignal.timeout(10_000),
+      })
+    let response: Response
+    try {
+      response = await post()
+      // About one message a second per webhook: a burst (several reminders due at once) waits
+      // out Slack's Retry-After once, at most 5 seconds, rather than losing the reminder.
+      if (response.status === 429) {
+        await response.body?.cancel().catch(() => {})
+        const after = Number(response.headers.get('retry-after'))
+        await new Promise((resolve) => setTimeout(resolve, Number.isFinite(after) && after >= 0 ? Math.min(after, 5) * 1000 : 1000))
+        response = await post()
+      }
+    } catch (error) {
+      // fetch's messages and causes can name the address: say only what kind of failure it was.
+      const failure = error as Error & { cause?: { code?: unknown } }
+      if (failure.name === 'TimeoutError' || failure.name === 'AbortError') throw new Error('Slack did not answer within 10 seconds')
+      if (failure.message === 'the address redirected') throw new Error('Slack redirected the message; check the webhook')
+      const code = typeof failure.cause?.code === 'string' && /^[A-Z_]{2,32}$/.test(failure.cause.code) ? failure.cause.code : undefined
+      throw new Error(`could not reach Slack${code ? ` (${code})` : ''}`)
+    }
+    if (!response.ok) {
+      const answer = (await response.text().catch(() => '')).trim()
+      const known = SLACK_ERROR.test(answer) ? answer : undefined
+      throw new Error(`Slack answered ${response.status}${known ? ` (${known})` : ''}${response.status === 403 || response.status === 404 || response.status === 410 ? ': the webhook was removed or its channel archived; make a new one' : ''}`)
+    }
+  }
+
+  /**
+   * The <url|label> of a Slack message: only an absolute http(s) address with nothing that would
+   * end it early. "Open in Vasta" only for the app's own address; another (a subscribed
+   * calendar's event) is labelled with its host, so it does not pass for Vasta.
+   */
+  private slackLink(url: string | undefined, label: string): string | undefined {
+    if (!url || !/^https?:\/\/[^\s<>|]+$/.test(url)) return undefined
+    let target: URL
+    try {
+      target = new URL(url)
+    } catch {
+      return undefined
+    }
+    let own = false
+    try {
+      own = !!this.options.webUrl && new URL(this.options.webUrl).origin === target.origin
+    } catch {}
+    const link = `<${url}|${own ? label : `Open ${target.host}`}>`
+    // A section's text takes 3,000 characters: a longer link (a calendar's) would fail the post.
+    return link.length <= 3000 ? link : undefined
   }
 
   private async deliver(user: User, settings: ReminderSettings, reminder: Reminder) {
@@ -727,6 +843,14 @@ export class ReminderService {
         results.push({ channel: 'telegram', ok: true })
       } catch (error) {
         results.push({ channel: 'telegram', ok: false, error: (error as Error).message })
+      }
+    }
+    if (settings.slack) {
+      try {
+        await this.postSlack(settings.slack.webhook, { title: `${reminder.icon ?? '⏰'} ${reminder.title}`, message: reminder.message, ...(reminder.url ? { url: reminder.url } : {}), label: 'Open in Vasta' })
+        results.push({ channel: 'slack', ok: true })
+      } catch (error) {
+        results.push({ channel: 'slack', ok: false, error: (error as Error).message })
       }
     }
     if (settings.desktop && this.options.desktop) {

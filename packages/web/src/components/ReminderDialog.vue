@@ -74,6 +74,7 @@ function channelGap(id: NagChannel): string {
   if (!s) return ''
   if (id === 'ntfy') return s.ntfy ? '' : t('reminders.gap.ntfy')
   if (id === 'telegram') return s.telegram && s.telegramReady ? '' : t('reminders.gap.telegram')
+  if (id === 'slack') return s.slack ? '' : t('reminders.gap.slack')
   if (id === 'push') return s.push?.devices.length ? '' : t('reminders.gap.push')
   if (id === 'desktop') return s.desktop ? '' : t('reminders.gap.desktop')
   if (id === 'takeover' || id === 'popup') return s.takeoverApps || desktop.value?.takeover ? '' : t('reminders.gap.desktopApp', { version: id === 'popup' ? '0.11' : '0.10' })

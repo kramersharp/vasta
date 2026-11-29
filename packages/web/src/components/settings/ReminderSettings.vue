@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Reminder channels (account-wide, across all spaces): where reminders reach you (ntfy, the
-// Telegram bot, desktop app notifications, and Web Push on phones and browsers), quiet hours, and
+// Telegram bot, a Slack webhook, desktop app notifications, and Web Push on phones and browsers), quiet hours, and
 // notifications about others' work. Per-space reminders (tasks, events, habits, food, custom rules)
 // live in Settings › Reminders (InsistentSettings.vue).
 import { computed, onMounted, ref } from 'vue'
@@ -20,6 +20,8 @@ const server = ref('https://ntfy.sh')
 const topic = ref('')
 const token = ref('')
 const telegram = ref(false)
+/** A new Slack webhook typed in; the saved one never comes back from the server. */
+const slackWebhook = ref('')
 const desktop = ref(true)
 const quietOn = ref(false)
 const quiet = ref({ from: '22:00', to: '07:30' })
@@ -37,6 +39,7 @@ function show(settings: ReminderSettings) {
   topic.value = settings.ntfy?.topic ?? ''
   token.value = ''
   telegram.value = settings.telegram
+  slackWebhook.value = ''
   desktop.value = settings.desktop
   quietOn.value = !!settings.quiet
   if (settings.quiet) quiet.value = { ...settings.quiet }
@@ -120,6 +123,7 @@ const dirty = computed(() => {
     topic.value.trim() !== (s.ntfy?.topic ?? '') ||
     !!token.value.trim() ||
     telegram.value !== s.telegram ||
+    !!slackWebhook.value.trim() ||
     desktop.value !== s.desktop ||
     JSON.stringify(nextQuiet) !== JSON.stringify(s.quiet) ||
     JSON.stringify(work.value) !== JSON.stringify(s.work)
@@ -135,6 +139,7 @@ async function save() {
       await authApi.saveReminders({
         ntfy: topic.value.trim() ? { server: server.value.trim(), topic: topic.value.trim(), ...(token.value.trim() ? { token: token.value.trim() } : {}) } : null,
         telegram: telegram.value,
+        ...(slackWebhook.value.trim() ? { slack: { webhook: slackWebhook.value.trim() } } : {}),
         desktop: desktop.value,
         quiet: quietOn.value ? quiet.value : null,
         work: work.value,
@@ -159,6 +164,17 @@ async function clearToken() {
   }
 }
 
+async function removeSlack() {
+  busy.value = true
+  try {
+    show(await authApi.saveReminders({ slack: null }))
+  } catch (failure) {
+    error.value = (failure as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
 async function test() {
   if (dirty.value) await save()
   if (error.value) return
@@ -166,7 +182,7 @@ async function test() {
   note.value = ''
   try {
     const results = await authApi.testReminders()
-    const names: Record<string, string> = { ntfy: 'ntfy', telegram: 'Telegram', desktop: t('settings.reminderChannels.testDesktop') }
+    const names: Record<string, string> = { ntfy: 'ntfy', telegram: 'Telegram', slack: 'Slack', desktop: t('settings.reminderChannels.testDesktop') }
     const name = (channel: string) => names[channel] ?? channel.replace(/^push:/, '')
     note.value = results.map((r) => `${name(r.channel)}: ${r.ok ? t('settings.reminderChannels.testSent') : r.error}`).join(' · ')
     // A device the push service no longer knows was removed: show the list as it is now.
@@ -208,6 +224,18 @@ async function test() {
             </span>
           </label>
         </div>
+      </div>
+
+      <div>
+        <h3 class="mb-2 flex items-center gap-1.5 text-sm font-medium"><AppIcon fallback="ph:slack-logo" class="text-ink-faint" /> Slack</h3>
+        <label :class="label">
+          {{ t('settings.reminderChannels.slackWebhook') }}
+          <input v-model="slackWebhook" :class="field" type="password" autocomplete="off" inputmode="url" :placeholder="current.slack ? t('settings.reminderChannels.slackWebhookSavedPlaceholder') : 'https://hooks.slack.com/services/…'" />
+          <span class="mt-1 block">
+            {{ t('settings.reminderChannels.slackWebhookHint') }}
+            <button v-if="current.slack" type="button" class="text-accent hover:underline" @click="removeSlack">{{ t('settings.reminderChannels.slackRemove') }}</button>
+          </span>
+        </label>
       </div>
 
       <label class="flex items-start gap-2.5 text-sm" :class="current.telegramReady ? '' : 'opacity-60'">
@@ -288,7 +316,7 @@ async function test() {
 
       <div class="flex flex-wrap items-center gap-2">
         <button type="submit" :class="primary" :disabled="!dirty || busy">{{ t('common.save') }}</button>
-        <button type="button" :class="secondary" :disabled="busy || (!topic.trim() && !telegram && !desktop && !devices.length)" @click="test">{{ t('settings.reminderChannels.sendTest') }}</button>
+        <button type="button" :class="secondary" :disabled="busy || (!topic.trim() && !telegram && !current.slack && !slackWebhook.trim() && !desktop && !devices.length)" @click="test">{{ t('settings.reminderChannels.sendTest') }}</button>
         <span v-if="note" class="text-sm text-ink-soft">{{ note }}</span>
         <span v-if="error" :class="errorText">{{ error }}</span>
       </div>

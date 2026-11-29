@@ -60,4 +60,16 @@ describe('safe fetch', () => {
     delete process.env.VASTA_ALLOW_PRIVATE_FETCH
     await expect(safeFetch(`http://127.0.0.1:${start}/ok`)).rejects.toThrow(PrivateAddressError)
   })
+
+  it("follows no redirect with redirect: 'error' (a Slack webhook)", async () => {
+    let reached = false
+    const target = await serve((_req, res) => {
+      reached = true
+      res.end('ok')
+    })
+    const start = await serve((_req, res) => res.writeHead(307, { location: `http://127.0.0.1:${target}/` }).end())
+    process.env.VASTA_ALLOW_PRIVATE_FETCH = '127.0.0.1'
+    await expect(safeFetch(`http://127.0.0.1:${start}/`, { method: 'POST', body: 'reminder', redirect: 'error' })).rejects.toThrow('redirected')
+    expect(reached).toBe(false)
+  })
 })

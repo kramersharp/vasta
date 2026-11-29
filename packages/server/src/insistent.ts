@@ -55,7 +55,7 @@ import type { ChangeFeed } from './events.ts'
  * Where a step of the ladder reaches the user. `popup`: the desktop app's window floating over
  * everything; `takeover`: the desktop app over the whole screen.
  */
-export const NAG_CHANNELS = ['push', 'desktop', 'ntfy', 'telegram', 'popup', 'takeover'] as const
+export const NAG_CHANNELS = ['push', 'desktop', 'ntfy', 'telegram', 'slack', 'popup', 'takeover'] as const
 export type NagChannel = (typeof NAG_CHANNELS)[number]
 
 export interface LadderStep {
