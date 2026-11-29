@@ -16,7 +16,7 @@ const AT = '2026-10-20T09:00:00.000Z'
 // 08:00 in São Paulo (UTC-3) on 20 October 2026.
 const EIGHT = Date.parse('2026-10-20T11:00:00.000Z')
 
-function setup() {
+function setup(respond: (url: string) => Response | Promise<Response> = () => new Response('{}')) {
   const store = new NodeStore(':memory:')
   store.putSpace({ id: 's', name: 'Notes', sidebar: [], createdAt: AT })
   for (const type of createBuiltinTypes('s', AT)) store.putType(type)
@@ -32,14 +32,18 @@ function setup() {
   store.putObject(newObject(habit, { title: 'Read', props: { remind: { kind: 'text', value: '08:00' }, [habitDoneKey('2026-10-20')]: DONE_VALUE } }, 'read', AT))
   store.putObject(newObject(meeting, { title: 'Standup', props: { when: { kind: 'date', value: { start: '2026-10-20T13:00:00.000Z', resolution: 'time' } } } }, 'standup', AT))
   const posts: { url: string; auth?: string; body: Record<string, unknown> }[] = []
+  const inits: RequestInit[] = []
   const fakeFetch = (async (url: string, init?: RequestInit) => {
     posts.push({ url, auth: (init?.headers as Record<string, string>).authorization, body: JSON.parse(String(init?.body)) })
-    return new Response('{}')
+    inits.push(init ?? {})
+    return respond(url)
   }) as typeof fetch
   const desktop = new DesktopListeners()
   const reminders = new ReminderService({ store, accounts, desktop, webUrl: 'https://notes.example', fetch: fakeFetch })
-  return { store, reminders, posts, desktop }
+  return { store, reminders, posts, inits, desktop }
 }
+
+const WEBHOOK = 'https://hooks.slack.com/services/' + ['T00000000', 'B00000000', 'XXXXXXXXXXXXXXXXXXXXXXXX'].join('/')
 
 describe('reminders', () => {
   it('sends a habit at its time unless done, and events minutes before, once each', async () => {
@@ -67,9 +71,165 @@ describe('reminders', () => {
     expect(() => reminders.save('u', { food: { dayLeft: '25:00' } })).toThrow('HH:MM')
     expect(() => reminders.save('u', { food: { week: { day: 7, at: '20:00' } } })).toThrow('weekday')
     reminders.save('u', { desktop: false })
-    await expect(reminders.test('u')).rejects.toThrow('set up ntfy, Telegram, the desktop app or notifications on a device')
+    await expect(reminders.test('u')).rejects.toThrow('set up ntfy, Telegram, Slack, the desktop app or notifications on a device')
     reminders.save('u', { ntfy: { topic: 'vasta' } })
     expect(await reminders.test('u')).toEqual([{ channel: 'ntfy', ok: true }])
+  })
+
+  it('keeps a Slack webhook that is one, never shows it, and removes it with null', () => {
+    const { reminders } = setup()
+    expect(reminders.view('u').slack).toBeUndefined()
+    const view = reminders.save('u', { slack: { webhook: `  ${WEBHOOK}\n` } })
+    expect(view.slack).toEqual({ hasWebhook: true })
+    expect(JSON.stringify(view)).not.toContain('abcdefghijklmnop')
+    expect(JSON.stringify(reminders.view('u'))).not.toContain('hooks.slack.com')
+    expect(reminders.settings('u').slack).toEqual({ webhook: WEBHOOK })
+
+    for (const bad of [
+      'http://hooks.slack.com/services/' + ['T00000000', 'B00000000', 'XXXXXXXXXXXXXXXXXXXXXXXX'].join('/'),
+      'https://hooks.slack.com.evil.example/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX',
+      'https://evil.example/https://hooks.slack.com/services/' + ['T00000000', 'B00000000', 'XXXXXXXXXXXXXXXXXXXXXXXX'].join('/'),
+      'https://user@hooks.slack.com/services/' + ['T00000000', 'B00000000', 'XXXXXXXXXXXXXXXXXXXXXXXX'].join('/'),
+      'https://hooks.slack.com:8443/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX',
+      `${WEBHOOK}?x=1`,
+      `${WEBHOOK}#x`,
+      `${WEBHOOK}/more`,
+      'https://hooks.slack.com/workflows/T00000000/A00000000/XXX/XXXXXXXXXXXXXXXXXXXXXXXX',
+      'https://HOOKS.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX',
+      'https://hooks.slack.com/services/T00000000/B00000000/XXX',
+      'https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXX XXXXXXXXXXXXXXXX',
+      'xoxb-not-a-webhook-0123456789',
+      '',
+    ]) {
+      expect(() => reminders.save('u', { slack: { webhook: bad } }), bad).toThrow('incoming webhook')
+      try {
+        reminders.save('u', { slack: { webhook: bad } })
+      } catch (error) {
+        // What was typed is never repeated (it may be a secret pasted in the wrong field).
+        if (bad) expect((error as Error).message).not.toContain(bad)
+      }
+    }
+    expect(() => reminders.save('u', { slack: { webhook: 42 as unknown as string } })).toThrow('incoming webhook')
+    // A refused address leaves the saved one as it was; other changes keep it too.
+    expect(reminders.settings('u').slack).toEqual({ webhook: WEBHOOK })
+    reminders.save('u', { telegram: false, slack: {} })
+    expect(reminders.settings('u').slack).toEqual({ webhook: WEBHOOK })
+    expect(reminders.save('u', { slack: null }).slack).toBeUndefined()
+    expect(reminders.settings('u').slack).toBeUndefined()
+  })
+
+  it('posts reminders to Slack as plain text with a link, and tests it', async () => {
+    const { store, reminders, posts, inits } = setup()
+    const habit = store.getType(builtinTypeId('s', 'habit'))!
+    const title = 'Meditate @here <!channel> & *bold* `code` <https://evil.example|breathe>'
+    store.putObject(newObject(habit, { title, props: { remind: { kind: 'text', value: '8h' } } }, 'meditate', AT))
+    reminders.save('u', { desktop: false, slack: { webhook: WEBHOOK } })
+    await reminders.tick(EIGHT - 60_000)
+    await reminders.tick(EIGHT + 15_000)
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).toEqual({
+      url: WEBHOOK,
+      body: {
+        // The notification's text: escaped, and the @-mentions broken so they ping no one.
+        text: '⏰ Meditate @\u200bhere &lt;!channel&gt; &amp; *bold* `code` &lt;https://evil.example|breathe&gt;\nNot done yet today',
+        blocks: [
+          // The user's text only ever in plain_text, which Slack never parses (no mentions, links or formatting).
+          { type: 'header', text: { type: 'plain_text', text: `⏰ ${title}`, emoji: true } },
+          { type: 'section', text: { type: 'plain_text', text: 'Not done yet today', emoji: true } },
+          { type: 'section', text: { type: 'mrkdwn', text: '<https://notes.example/o/meditate|Open in Vasta>' } },
+        ],
+        unfurl_links: false,
+        unfurl_media: false,
+      },
+    })
+    expect(inits[0]).toMatchObject({ method: 'POST', redirect: 'error', signal: expect.any(AbortSignal) })
+    expect(await reminders.test('u')).toEqual([{ channel: 'slack', ok: true }])
+    expect((posts[1]!.body as { text: string }).text).toBe('⏰ Vasta reminders work\nHabits, events and food will remind you here.')
+  })
+
+  it('labels a link that leaves Vasta with its host', async () => {
+    const { reminders, posts } = setup()
+    reminders.save('u', { desktop: false, slack: { webhook: WEBHOOK } })
+    await reminders.notify('u', 'comment', { key: 'k', title: 'A comment', message: 'hi', tag: 'speech_balloon', url: 'https://calendar.example/event/1' })
+    const blocks = (posts[0]!.body as { blocks: { text: { text: string } }[] }).blocks
+    expect(blocks.at(-1)!.text.text).toBe('<https://calendar.example/event/1|Open calendar.example>')
+    // A look-alike of the app's own address is not the app.
+    await reminders.notify('u', 'comment', { key: 'k2', title: 'A comment', message: 'hi', tag: 'speech_balloon', url: 'https://notes.example.evil.example/o/x' })
+    const second = (posts[1]!.body as { blocks: { text: { text: string } }[] }).blocks
+    expect(second.at(-1)!.text.text).toBe('<https://notes.example.evil.example/o/x|Open notes.example.evil.example>')
+  })
+
+  it('says when Slack refuses, without the address, and the other channels still go', async () => {
+    let answer: () => Response | Promise<Response> = () => new Response('no_service', { status: 404 })
+    const { reminders, posts } = setup((url) => (url.startsWith('https://hooks.slack.com/') ? answer() : new Response('{}')))
+    reminders.save('u', { desktop: false, ntfy: { topic: 'vasta' }, slack: { webhook: WEBHOOK } })
+    const results = await reminders.test('u')
+    expect(results).toEqual([
+      { channel: 'ntfy', ok: true },
+      { channel: 'slack', ok: false, error: expect.stringContaining('Slack answered 404 (no_service)') },
+    ])
+    expect(results[1]!.error).not.toContain('hooks.slack.com')
+    expect(results[1]!.error).not.toContain('abcdefgh')
+
+    // What is not one of Slack's error codes is not repeated: it could echo the address.
+    const secret = 'abcdefghijklmnopqrstuvwx'
+    const warned: string[] = []
+    const warn = console.warn
+    console.warn = (...args: unknown[]) => void warned.push(args.join(' '))
+    try {
+      answer = () => new Response(`invalid webhook ${WEBHOOK}`, { status: 400 })
+      expect((await reminders.test('u'))[1]).toEqual({ channel: 'slack', ok: false, error: 'Slack answered 400' })
+      answer = () => Promise.reject(new TypeError(`fetch failed for ${WEBHOOK}`, { cause: Object.assign(new Error(`connect ${WEBHOOK}`), { code: 'ECONNRESET' }) }))
+      expect((await reminders.test('u'))[1]).toEqual({ channel: 'slack', ok: false, error: 'could not reach Slack (ECONNRESET)' })
+      answer = () => Promise.reject(new Error(`network down at ${WEBHOOK}`))
+      expect((await reminders.test('u'))[1]).toEqual({ channel: 'slack', ok: false, error: 'could not reach Slack' })
+      answer = () => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+      expect((await reminders.test('u'))[1]).toEqual({ channel: 'slack', ok: false, error: 'Slack did not answer within 10 seconds' })
+      answer = () => new Response(`<script>${'x'.repeat(200)}</script>`, { status: 500 })
+      expect((await reminders.test('u'))[1]).toEqual({ channel: 'slack', ok: false, error: 'Slack answered 500' })
+    } finally {
+      console.warn = warn
+    }
+    expect(warned.length).toBeGreaterThan(0)
+    expect(warned.join('\n')).not.toContain(secret)
+
+    // A habit still reaches ntfy while Slack fails.
+    const before = posts.length
+    await reminders.tick(EIGHT - 60_000)
+    await reminders.tick(EIGHT + 15_000)
+    expect(posts.slice(before).map((p) => p.url)).toEqual(['https://ntfy.sh', WEBHOOK])
+  })
+
+  it('waits out the Slack rate limit once, and leaves out a link too long for a block', async () => {
+    let calls = 0
+    const { reminders, posts } = setup(() => (++calls === 1 ? new Response('rate_limited', { status: 429, headers: { 'retry-after': '0' } }) : new Response('ok')))
+    reminders.save('u', { desktop: false, slack: { webhook: WEBHOOK } })
+    expect(await reminders.test('u')).toEqual([{ channel: 'slack', ok: true }])
+    expect(posts).toHaveLength(2)
+    // Twice limited: reported, not retried again.
+    calls = -10
+    const limited = setup(() => new Response('rate_limited', { status: 429, headers: { 'retry-after': '0' } }))
+    limited.reminders.save('u', { desktop: false, slack: { webhook: WEBHOOK } })
+    expect(await limited.reminders.test('u')).toEqual([{ channel: 'slack', ok: false, error: 'Slack answered 429 (rate_limited)' }])
+    expect(limited.posts).toHaveLength(2)
+
+    const long = `https://calendar.example/${'a'.repeat(3100)}`
+    await reminders.notify('u', 'comment', { key: 'long', title: 'An event', message: 'soon', tag: 'calendar', url: long })
+    const blocks = (posts.at(-1)!.body as { blocks: { type: string; text: { text: string } }[] }).blocks
+    expect(blocks.map((b) => b.text.text)).toEqual(['⏰ An event', 'soon'])
+  })
+
+  it('still reaches the channels after Slack when it fails', async () => {
+    const { reminders, desktop } = setup(() => Promise.reject(new Error('down')))
+    reminders.save('u', { slack: { webhook: WEBHOOK } })
+    const shown: DesktopNotification[] = []
+    const stop = desktop.listen('u', (n) => shown.push(n))
+    expect(await reminders.test('u')).toEqual([
+      { channel: 'slack', ok: false, error: 'could not reach Slack' },
+      { channel: 'desktop', ok: true },
+    ])
+    expect(shown).toHaveLength(1)
+    stop()
   })
 
   it('tells desktop apps that listen, and says when none is open', async () => {

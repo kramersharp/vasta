@@ -6,6 +6,14 @@ GitHub release page.
 
 ## Unreleased
 
+### Added
+
+- **Reminders in Slack.** Settings › Reminder channels takes a Slack incoming webhook
+  (`https://hooks.slack.com/services/…`, nothing else): reminders, notices about others' work and
+  "Send a test" post there, with a link to answer in Vasta, and Slack is a channel a reminder's
+  steps can name. The address stays on the server; "Remove Slack" forgets it. Slack gets no
+  one-click answer buttons, since everyone in the channel could press them.
+
 ## 0.14.0 (2026-11-24)
 
 ### Added

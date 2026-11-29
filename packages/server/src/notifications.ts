@@ -2,7 +2,7 @@
 // you in a comment (@username), or commented on something you follow (you made it, a person field
 // names you, or you commented on it). Worked out where a user's write is applied (Store.onObjectWrite,
 // so the app, sync pushes, captures and agents alike), kept in the `notifications` table for the
-// app's bell, and sent through the user's reminder channels (ntfy, Telegram, desktop) when their
+// app's bell, and sent through the user's reminder channels (ntfy, Telegram, Slack, desktop) when their
 // Settings › Reminders ask for that kind. Kept 30 days.
 import { commentsOf, mentionedPeople, type Id, type IsoDateTime, type ObjectRecord, type Person, type PropertyValue } from '@vasta/core'
 import type { NodeStore } from '@vasta/core/node'

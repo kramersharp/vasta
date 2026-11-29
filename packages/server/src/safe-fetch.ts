@@ -77,7 +77,7 @@ export async function assertPublicUrl(url: URL, resolve: typeof lookup = lookup)
 
 /**
  * fetch() with redirects followed by hand, checking each address. The response's `url` is the
- * final address, as with `redirect: 'follow'`. Credentials are dropped when a redirect leaves the
+ * final address, as with `redirect: 'follow'` (`redirect: 'error'` refuses any redirect). Credentials are dropped when a redirect leaves the
  * origin, like browsers do.
  */
 export async function safeFetch(input: string | URL, init: RequestInit = {}, resolve: typeof lookup = lookup): Promise<Response> {
@@ -92,6 +92,8 @@ export async function safeFetch(input: string | URL, init: RequestInit = {}, res
       return response
     }
     await response.body?.cancel().catch(() => {})
+    // redirect: 'error' (a Slack webhook): never follow, as fetch() itself would refuse.
+    if (init.redirect === 'error') throw new Error('the address redirected')
     if (hop >= MAX_REDIRECTS) throw new Error('too many redirects')
     const next = new URL(location, url)
     if (next.origin !== url.origin) {

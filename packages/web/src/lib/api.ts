@@ -83,10 +83,12 @@ export interface SpaceReminders {
   food: FoodReminders
 }
 
-/** Settings › Reminders (server/src/reminders.ts); the ntfy token stays on the server. */
+/** Settings › Reminders (server/src/reminders.ts); the ntfy token and the Slack webhook stay on the server. */
 export interface ReminderSettings {
   ntfy?: { server: string; topic: string; hasToken: boolean }
   telegram: boolean
+  /** A Slack incoming webhook is set. */
+  slack?: { hasWebhook: true }
   /** As system notifications in the desktop apps open (0.1.10 and later). */
   desktop: boolean
   habits: boolean
@@ -161,6 +163,8 @@ export interface ReminderChanges {
   /** token: a string sets it, '' clears it, absent keeps it; null turns ntfy off. */
   ntfy?: { server?: string; topic?: string; token?: string } | null
   telegram?: boolean
+  /** webhook: an https://hooks.slack.com/services/… address sets it; null removes Slack. */
+  slack?: { webhook?: string } | null
   desktop?: boolean
   habits?: boolean
   habitsStyle?: AutoReminderStyle
@@ -175,7 +179,7 @@ export interface ReminderChanges {
 
 // Insistent reminders (server/src/insistent.ts) ---------------------------------
 
-export type NagChannel = 'push' | 'desktop' | 'ntfy' | 'telegram' | 'popup' | 'takeover'
+export type NagChannel = 'push' | 'desktop' | 'ntfy' | 'telegram' | 'slack' | 'popup' | 'takeover'
 export interface LadderStep {
   /** Minutes after it starts, snoozes left out. */
   after: number

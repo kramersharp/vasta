@@ -556,7 +556,7 @@ function registerReminderTools(server: McpServer, tools: AgentTools) {
       .min(1)
       .max(6)
       .optional()
-      .describe('A ladder of its own (wins over style). Channels: push (phones and browsers), desktop (the desktop app’s notification), ntfy, telegram, popup (a desktop window floating over everything), takeover (the desktop app over the whole screen)'),
+      .describe('A ladder of its own (wins over style). Channels: push (phones and browsers), desktop (the desktop app’s notification), ntfy, telegram, slack (a Slack channel through its webhook; a link to answer, no buttons), popup (a desktop window floating over everything), takeover (the desktop app over the whole screen)'),
     snooze: z.number().int().optional().describe('Minutes a snooze lasts (5, 10, 15, 30 or 60)'),
     climbAfter: z.number().int().min(1).nullable().optional().describe('Snoozes that climb one step; null: snoozing never climbs'),
     escapeAfter: z.number().int().min(0).optional().describe('Seconds before the takeover offers its way out'),
